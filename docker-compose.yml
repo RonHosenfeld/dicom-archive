@@ -53,6 +53,7 @@ services:
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10737418240}
       ROUTING_MAX_ATTEMPTS: ${ROUTING_MAX_ATTEMPTS:-30}
       REMOTE_STABILITY_SECONDS: ${REMOTE_STABILITY_SECONDS:-120}
+      PRIOR_RESEND_AFTER_DAYS: ${PRIOR_RESEND_AFTER_DAYS:-30}
       # Directories under which storage volumes may be registered for bulk import
       IMPORT_ALLOWED_ROOTS: ${IMPORT_ALLOWED_ROOTS:-/import}
     healthcheck:

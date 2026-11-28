@@ -646,6 +646,42 @@ Click **Route Log** in the sidebar to see:
 - Number of attempts
 - Error message on failure
 
+### Routing prior studies with the current exam
+
+A rule can also send each patient's **prior studies** when a new study arrives — for
+example "a new MG exam goes to the reading site together with the 5 most recent prior MG
+or breast US exams from the last 10 years". In the rule editor, fill in **Prior studies**:
+
+| Field | Example | Meaning |
+|---|---|---|
+| Number of priors | `5` | How many of the most recent qualifying studies to send (empty = none) |
+| Prior modalities | `MG,US` | A prior must contain one of these (empty = the rule's modality) |
+| Look back (years) | `10` | Ignore priors older than this, relative to the new study's date |
+| Prior description pattern | `MAMMO\|BREAST` | Regex on the prior's study description — keeps e.g. abdominal ultrasound out |
+
+How it behaves:
+- Priors are chosen **once per new study and destination**, the first time the rule
+  matches the study. They go to the same destinations as the current exam; direct
+  destinations receive them **after** current exams (lower queue priority), remote
+  agents receive each prior as a complete study.
+- A prior already delivered to that destination within `PRIOR_RESEND_AFTER_DAYS`
+  (default 30) is not sent again, so a patient's second exam a week later does not
+  resend the same history.
+- **Safety:** priors are *not* sent for a patient with no Patient ID, or with unresolved
+  identity conflicts (`GET /api/identity-conflicts`). Resolve the conflict, then retry
+  the request.
+- Priors include studies cataloged by bulk import, so historical archives become
+  available as priors once indexed.
+- CAD reports, key objects and presentation states that arrive *before* the first
+  image of a study are sent along when the rule first matches (catch-up).
+
+See what was sent for each exam, and why anything was not:
+`GET /api/prior-requests?study_uid=<uid>` (statuses: `queued`, `satisfied` — everything
+was already at the destination, `skipped` — with the reason, `failed`).
+`POST /api/prior-requests/{id}/retry` re-runs selection;
+`POST /api/studies/{studyUid}/route-priors` with `{"rule_id": n}` sends priors for any
+study on demand.
+
 ---
 
 ## 10. Multi-Site Deployments

@@ -23,6 +23,9 @@ public sealed record RoutingOptions
     public int MaxFilesPerAssociation { get; init; } = 50;
     public long MaxBytesPerAssociation { get; init; } = 2L * 1024 * 1024 * 1024;
 
+    /// <summary>A prior already delivered to a destination within this window is not sent again.</summary>
+    public TimeSpan PriorResendAfter { get; init; } = TimeSpan.FromDays(30);
+
     public TimeSpan BackoffFor(int attempts)
     {
         var exp = Math.Min(attempts - 1, 20);
@@ -35,6 +38,7 @@ public sealed record RoutingOptions
         MaxAttempts     = c.GetValue("ROUTING_MAX_ATTEMPTS", 30),
         RemoteStability = TimeSpan.FromSeconds(c.GetValue("REMOTE_STABILITY_SECONDS", 120)),
         SendLease       = TimeSpan.FromMinutes(c.GetValue("ROUTING_SEND_LEASE_MINUTES", 15)),
+        PriorResendAfter = TimeSpan.FromDays(c.GetValue("PRIOR_RESEND_AFTER_DAYS", 30)),
     };
 }
 

@@ -10,6 +10,8 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
     public DbSet<StorageVolume> StorageVolumes => Set<StorageVolume>();
     public DbSet<ImportJob> ImportJobs => Set<ImportJob>();
     public DbSet<ImportFile> ImportFiles => Set<ImportFile>();
+    public DbSet<PriorRouteRequest> PriorRouteRequests => Set<PriorRouteRequest>();
+    public DbSet<PriorRouteItem> PriorRouteItems => Set<PriorRouteItem>();
     public DbSet<Series> Series => Set<Series>();
     public DbSet<Instance> Instances => Set<Instance>();
     public DbSet<AeDestination> AeDestinations => Set<AeDestination>();
@@ -125,6 +127,10 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(r => r.MatchDescriptionPattern).HasColumnName("match_description_pattern");
             e.Property(r => r.MatchReferringPattern).HasColumnName("match_referring_pattern");
             e.Property(r => r.OnReceive).HasColumnName("on_receive");
+            e.Property(r => r.PriorCount).HasColumnName("prior_count");
+            e.Property(r => r.PriorModalities).HasColumnName("prior_modalities");
+            e.Property(r => r.PriorMaxAgeYears).HasColumnName("prior_max_age_years");
+            e.Property(r => r.PriorDescriptionPattern).HasColumnName("prior_description_pattern");
             e.Property(r => r.Description).HasColumnName("description");
             e.Property(r => r.CreatedAt).HasColumnName("created_at");
             e.Property(r => r.UpdatedAt).HasColumnName("updated_at");
@@ -156,6 +162,7 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(rl => rl.SentAt).HasColumnName("sent_at");
             e.Property(rl => rl.NextAttemptAt).HasColumnName("next_attempt_at");
             e.Property(rl => rl.ClaimedAt).HasColumnName("claimed_at");
+            e.Property(rl => rl.Priority).HasColumnName("priority");
             e.HasOne(rl => rl.Instance).WithMany().HasForeignKey(rl => rl.InstanceId);
             e.HasOne(rl => rl.Rule).WithMany().HasForeignKey(rl => rl.RuleId);
             e.HasOne(rl => rl.Destination).WithMany().HasForeignKey(rl => rl.DestinationId);
@@ -250,6 +257,45 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(f => f.InstanceUid).HasColumnName("instance_uid");
             e.Property(f => f.Error).HasColumnName("error");
             e.Property(f => f.ProcessedAt).HasColumnName("processed_at");
+        });
+
+        // ── prior_route_requests / prior_route_items ──
+        modelBuilder.Entity<PriorRouteRequest>(e =>
+        {
+            e.ToTable("prior_route_requests");
+            e.Property(r => r.Id).HasColumnName("id");
+            e.Property(r => r.TriggerType).HasColumnName("trigger_type");
+            e.Property(r => r.TriggerKey).HasColumnName("trigger_key");
+            e.Property(r => r.TriggerStudyUid).HasColumnName("trigger_study_uid");
+            e.Property(r => r.TriggerAccession).HasColumnName("trigger_accession");
+            e.Property(r => r.PatientId).HasColumnName("patient_id");
+            e.Property(r => r.ReferenceDate).HasColumnName("reference_date");
+            e.Property(r => r.RuleId).HasColumnName("rule_id");
+            e.Property(r => r.DestinationId).HasColumnName("destination_id");
+            e.Property(r => r.Status).HasColumnName("status");
+            e.Property(r => r.PriorsSelected).HasColumnName("priors_selected");
+            e.Property(r => r.InstancesQueued).HasColumnName("instances_queued");
+            e.Property(r => r.Detail).HasColumnName("detail");
+            e.Property(r => r.CreatedAt).HasColumnName("created_at");
+            e.Property(r => r.ProcessedAt).HasColumnName("processed_at");
+            e.HasOne(r => r.Patient).WithMany().HasForeignKey(r => r.PatientId);
+            e.HasOne(r => r.Rule).WithMany().HasForeignKey(r => r.RuleId);
+            e.HasOne(r => r.Destination).WithMany().HasForeignKey(r => r.DestinationId);
+            e.HasMany(r => r.Items).WithOne().HasForeignKey(i => i.RequestId);
+        });
+        modelBuilder.Entity<PriorRouteItem>(e =>
+        {
+            e.ToTable("prior_route_items");
+            e.Property(i => i.Id).HasColumnName("id");
+            e.Property(i => i.RequestId).HasColumnName("request_id");
+            e.Property(i => i.Rank).HasColumnName("rank");
+            e.Property(i => i.PriorStudyUid).HasColumnName("prior_study_uid");
+            e.Property(i => i.PriorStudyDate).HasColumnName("prior_study_date");
+            e.Property(i => i.Description).HasColumnName("description");
+            e.Property(i => i.Modalities).HasColumnName("modalities");
+            e.Property(i => i.InstancesQueued).HasColumnName("instances_queued");
+            e.Property(i => i.InstancesAlreadySent).HasColumnName("instances_already_sent");
+            e.Property(i => i.Action).HasColumnName("action");
         });
 
         // ── agents ──

@@ -7,6 +7,7 @@ using FellowOakDicom;
 using FellowOakDicom.Network;
 using FellowOakDicom.Network.Client;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace DicomArchive.Server.Services;
 
@@ -83,6 +84,7 @@ public class RouterService(
             .SelectMany(r => r.RuleDestinations
                 .Where(rd => rd.Destination.Enabled)
                 .Select(rd => new {
+                    Rule = r,
                     RuleId = r.Id,
                     RuleName = r.Name,
                     rd.DestinationId,
@@ -101,54 +103,133 @@ public class RouterService(
             matchingDestinations.Count, instanceId,
             string.Join(", ", matchingDestinations.Select(d => $"{d.Destination.Name}[mode={d.Destination.RoutingMode}]")));
 
-        int queued = 0;
-        foreach (var match in matchingDestinations)
+        // One transaction for every routing decision about this instance: per-instance
+        // routes, study-level first-match actions and prior requests commit together.
+        // Run through the execution strategy (Aspire enables retries), with a fresh context
+        // per attempt so a retried attempt never re-adds tracked entities.
+        var queued = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
-            if (match.Destination.RoutingMode == "remote")
-            {
-                if (string.IsNullOrEmpty(studyUid)) continue;
+            await using var wdb = await dbFactory.CreateDbContextAsync();
+            await using var tx = await wdb.Database.BeginTransactionAsync();
 
-                // Study-level route that waits for the study to stop growing before it is
-                // published (see PromoteStableRemoteRoutesAsync). Every instance bumps
-                // last_instance_at; the partial unique index guarantees one active row
-                // per study × destination even with parallel confirms.
-                await ExecuteAsync(db, """
-                    INSERT INTO remote_routing_log
-                        (study_uid, rule_id, destination_id, remote_agent_ae, status, last_instance_at)
-                    VALUES (@p0, @p1, @p2, @p3, 'waiting', NOW())
-                    ON CONFLICT (study_uid, destination_id) WHERE status IN ('waiting', 'published', 'claimed')
-                    DO UPDATE SET
-                        last_instance_at = NOW(),
-                        status           = CASE WHEN remote_routing_log.status = 'published'
-                                                THEN 'waiting' ELSE remote_routing_log.status END,
-                        resend_after_ack = remote_routing_log.resend_after_ack
-                                           OR remote_routing_log.status = 'claimed'
-                    """, studyUid, match.RuleId, match.DestinationId, match.Destination.RemoteAgentAe);
+            // Agents confirm a study's instances in parallel. Serialise routing decisions per
+            // study so first-match actions (catch-up, prior requests) and per-instance routes
+            // see each other's rows instead of racing — otherwise an object can be queued twice.
+            if (!string.IsNullOrEmpty(studyUid))
+                await ExecuteAsync(wdb, "SELECT pg_advisory_xact_lock(hashtextextended(@p0, 0))", studyUid);
 
-                logger.LogInformation(
-                    "Remote route pending stability: study={StudyUid} → agent={Agent} dest={DestId} (rule: {Rule})",
-                    studyUid, match.Destination.RemoteAgentAe, match.DestinationId, match.RuleName);
-            }
-            else
+            int queued = 0;
+            foreach (var match in matchingDestinations)
             {
-                db.RoutingLog.Add(new RoutingLogEntry
+                queued += await OnFirstStudyMatchAsync(wdb, match.Rule, match.Destination, studyUid, instanceId);
+
+                if (match.Destination.RoutingMode == "remote")
                 {
-                    InstanceId    = instanceId,
-                    RuleId        = match.RuleId,
-                    DestinationId = match.DestinationId,
-                    Status        = "queued",
-                    QueuedAt      = DateTime.UtcNow,
-                });
-                logger.LogInformation(
-                    "Queued route: instance={Id} → dest={DestId} (rule: {Rule})",
-                    instanceId, match.DestinationId, match.RuleName);
-            }
-            queued++;
-        }
+                    if (string.IsNullOrEmpty(studyUid)) continue;
 
-        await db.SaveChangesAsync();
+                    // Study-level route that waits for the study to stop growing before it is
+                    // published (see PromoteStableRemoteRoutesAsync). Every instance bumps
+                    // last_instance_at; the partial unique index guarantees one active row
+                    // per study × destination even with parallel confirms.
+                    await ExecuteAsync(wdb, """
+                        INSERT INTO remote_routing_log
+                            (study_uid, rule_id, destination_id, remote_agent_ae, status, last_instance_at)
+                        VALUES (@p0, @p1, @p2, @p3, 'waiting', NOW())
+                        ON CONFLICT (study_uid, destination_id) WHERE status IN ('waiting', 'published', 'claimed')
+                        DO UPDATE SET
+                            last_instance_at = NOW(),
+                            status           = CASE WHEN remote_routing_log.status = 'published'
+                                                    THEN 'waiting' ELSE remote_routing_log.status END,
+                            resend_after_ack = remote_routing_log.resend_after_ack
+                                               OR remote_routing_log.status = 'claimed'
+                        """, studyUid, match.RuleId, match.DestinationId, match.Destination.RemoteAgentAe);
+
+                    logger.LogInformation(
+                        "Remote route pending stability: study={StudyUid} → agent={Agent} dest={DestId} (rule: {Rule})",
+                        studyUid, match.Destination.RemoteAgentAe, match.DestinationId, match.RuleName);
+                }
+                else
+                {
+                    // Skip if this instance is already queued / in flight for the destination
+                    // (e.g. it was just queued by a companion catch-up or another rule).
+                    var added = await ExecuteAsync(wdb, """
+                        INSERT INTO routing_log (instance_id, rule_id, destination_id, status, queued_at, priority)
+                        SELECT @p0, @p1, @p2, 'queued', NOW(), 100
+                        WHERE NOT EXISTS (SELECT 1 FROM routing_log
+                                          WHERE instance_id = @p0 AND destination_id = @p2
+                                            AND status IN ('queued', 'sending', 'failed'))
+                        """, instanceId, match.RuleId, match.DestinationId);
+                    if (added == 0) continue;
+                    logger.LogInformation(
+                        "Queued route: instance={Id} → dest={DestId} (rule: {Rule})",
+                        instanceId, match.DestinationId, match.RuleName);
+                }
+                queued++;
+            }
+
+            await wdb.SaveChangesAsync();
+            await tx.CommitAsync();
+            return queued;
+        });
+
         activity?.SetTag("routes.queued", queued);
         return queued;
+    }
+
+    /// <summary>
+    /// Study-level actions that run exactly once per study × rule × destination, the first
+    /// time the rule matches any instance of the study:
+    ///  1. catch-up — companion objects (SR/KO/PR/DOC/OT) that arrived before the first
+    ///     matching image are queued too (direct destinations; remote routes are study-level);
+    ///  2. a prior-route request if the rule asks for priors (processed by PriorRoutingService).
+    /// Returns the number of extra routes queued.
+    /// </summary>
+    private async Task<int> OnFirstStudyMatchAsync(
+        ArchiveDbContext db, RoutingRule rule, AeDestination dest, string studyUid, int instanceId)
+    {
+        if (string.IsNullOrEmpty(studyUid)) return 0;
+
+        var first = await ExecuteAsync(db, """
+            INSERT INTO study_rule_matches (study_uid, rule_id, destination_id)
+            VALUES (@p0, @p1, @p2) ON CONFLICT DO NOTHING
+            """, studyUid, rule.Id, dest.Id);
+        if (first == 0) return 0;
+
+        var extra = 0;
+        if (dest.RoutingMode != "remote")
+        {
+            extra = await ExecuteAsync(db, """
+                INSERT INTO routing_log (instance_id, rule_id, destination_id, status, queued_at, priority)
+                SELECT i.id, @p1, @p2, 'queued', NOW(), 100
+                FROM instances i
+                JOIN series s ON s.id = i.series_id
+                JOIN exams  e ON e.id = s.exam_id
+                WHERE e.study_uid = @p0 AND i.status = 'stored' AND i.id <> @p3
+                  AND COALESCE(s.modality, '') IN ('SR', 'KO', 'PR', 'DOC', 'OT')
+                  AND NOT EXISTS (SELECT 1 FROM routing_log rl
+                                  WHERE rl.instance_id = i.id AND rl.destination_id = @p2)
+                """, studyUid, rule.Id, dest.Id, instanceId);
+            if (extra > 0)
+                logger.LogInformation("Catch-up: {Count} companion object(s) of study {StudyUid} queued for dest {DestId}",
+                    extra, studyUid, dest.Id);
+        }
+
+        if (rule.PriorCount is > 0)
+        {
+            var created = await ExecuteAsync(db, """
+                INSERT INTO prior_route_requests
+                    (trigger_type, trigger_key, trigger_study_uid, trigger_accession,
+                     patient_id, reference_date, rule_id, destination_id)
+                SELECT 'study', e.study_uid, e.study_uid, e.accession,
+                       e.patient_id, COALESCE(e.study_date, CURRENT_DATE), @p1, @p2
+                FROM exams e WHERE e.study_uid = @p0
+                ON CONFLICT (trigger_key, rule_id, destination_id) DO NOTHING
+                """, studyUid, rule.Id, dest.Id);
+            if (created > 0)
+                logger.LogInformation("Prior request created: study={StudyUid} rule={Rule} dest={DestId} (up to {N} priors)",
+                    studyUid, rule.Name, dest.Id, rule.PriorCount);
+        }
+        return extra;
     }
 
     private bool PatternMatches(RoutingRule rule, string? pattern, string value)
@@ -233,7 +314,7 @@ public class RouterService(
                     JOIN ae_destinations d ON d.id = rl.destination_id AND d.enabled
                     WHERE rl.status IN ('queued', 'failed')
                       AND (rl.next_attempt_at IS NULL OR rl.next_attempt_at <= NOW())
-                    ORDER BY rl.queued_at
+                    ORDER BY rl.priority, rl.queued_at
                     LIMIT @p0
                     FOR UPDATE OF rl SKIP LOCKED)
                 RETURNING id
@@ -284,7 +365,7 @@ public class RouterService(
             .Include(rl => rl.Instance)
             .Include(rl => rl.Destination)
             .Where(rl => entryIds.Contains(rl.Id))
-            .OrderBy(rl => rl.QueuedAt)
+            .OrderBy(rl => rl.Priority).ThenBy(rl => rl.QueuedAt)
             .ToListAsync(ct);
         if (entries.Count == 0) return;
 
@@ -615,6 +696,7 @@ public class RouterService(
             await conn.OpenAsync();
         var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
+        cmd.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
         for (int i = 0; i < parameters.Length; i++)
         {
             var p = cmd.CreateParameter();
@@ -625,7 +707,7 @@ public class RouterService(
         return cmd;
     }
 
-    private static async Task<int> ExecuteAsync(ArchiveDbContext db, string sql, params object?[] parameters)
+    internal static async Task<int> ExecuteAsync(ArchiveDbContext db, string sql, params object?[] parameters)
     {
         await using var cmd = await CommandAsync(db, sql, parameters);
         return await cmd.ExecuteNonQueryAsync();

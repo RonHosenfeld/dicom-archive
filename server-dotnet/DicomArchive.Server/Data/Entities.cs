@@ -103,6 +103,16 @@ public class RoutingRule
     public string? MatchDescriptionPattern { get; set; }
     public string? MatchReferringPattern { get; set; }
     public bool OnReceive { get; set; }
+
+    // ── Prior routing: when this rule first matches a study, also send that patient's priors ──
+    /// <summary>How many prior studies to send (null / 0 = none).</summary>
+    public int? PriorCount { get; set; }
+    /// <summary>Prior must contain one of these modalities; null = the rule's modality, else the trigger study's.</summary>
+    public List<string>? PriorModalities { get; set; }
+    /// <summary>Only priors at most this many years older than the trigger study.</summary>
+    public int? PriorMaxAgeYears { get; set; }
+    /// <summary>Regex (case-insensitive) a prior's study description must match, e.g. MAMMO|BREAST.</summary>
+    public string? PriorDescriptionPattern { get; set; }
     public string? Description { get; set; }
     public DateTime? CreatedAt { get; set; }
     public DateTime? UpdatedAt { get; set; }
@@ -134,6 +144,8 @@ public class RoutingLogEntry
     public DateTime? NextAttemptAt { get; set; }
     /// <summary>Lease timestamp while 'sending'; expired leases are re-queued.</summary>
     public DateTime? ClaimedAt { get; set; }
+    /// <summary>Lower sends first: current exams 100, priors 200.</summary>
+    public int Priority { get; set; } = 100;
 
     public Instance? Instance { get; set; }
     public RoutingRule? Rule { get; set; }
@@ -252,4 +264,51 @@ public class ImportFile
     public string? InstanceUid { get; set; }
     public string? Error { get; set; }
     public DateTime? ProcessedAt { get; set; }
+}
+
+/// <summary>
+/// A request to send a patient's prior studies to a destination, created when a
+/// prior-enabled rule first matches a study (trigger_type 'study'), by an HL7 order
+/// ('order'), or manually ('manual'). Processed by PriorRoutingService.
+/// </summary>
+public class PriorRouteRequest
+{
+    public int Id { get; set; }
+    public string TriggerType { get; set; } = "study";
+    /// <summary>Study UID for study/manual triggers; "ORDER:{accession}" for orders. Unique per rule × destination.</summary>
+    public string TriggerKey { get; set; } = "";
+    public string? TriggerStudyUid { get; set; }
+    public string? TriggerAccession { get; set; }
+    public int PatientId { get; set; }
+    public DateOnly? ReferenceDate { get; set; }
+    public int? RuleId { get; set; }
+    public int? DestinationId { get; set; }
+    /// <summary>pending → queued (priors enqueued) | satisfied (all already at the destination) | skipped (safety / none qualify) | failed</summary>
+    public string Status { get; set; } = "pending";
+    public int PriorsSelected { get; set; }
+    public int InstancesQueued { get; set; }
+    public string? Detail { get; set; }
+    public DateTime? CreatedAt { get; set; }
+    public DateTime? ProcessedAt { get; set; }
+
+    public Patient? Patient { get; set; }
+    public RoutingRule? Rule { get; set; }
+    public AeDestination? Destination { get; set; }
+    public List<PriorRouteItem> Items { get; set; } = [];
+}
+
+/// <summary>One prior study chosen for a request — the audit of what was sent and why.</summary>
+public class PriorRouteItem
+{
+    public int Id { get; set; }
+    public int RequestId { get; set; }
+    public int Rank { get; set; }
+    public string PriorStudyUid { get; set; } = "";
+    public DateOnly? PriorStudyDate { get; set; }
+    public string? Description { get; set; }
+    public List<string> Modalities { get; set; } = [];
+    public int InstancesQueued { get; set; }
+    public int InstancesAlreadySent { get; set; }
+    /// <summary>direct: queued per instance; remote: study published to the agent; or already_delivered.</summary>
+    public string Action { get; set; } = "";
 }

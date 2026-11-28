@@ -85,10 +85,26 @@ Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /
 - Not yet: a periodic fixity job that hashes / re-verifies instances with `sha256 IS NULL`;
   detection of files deleted from a volume after import.
 
-### Phase 6 — Prior routing rules
-- Rule columns `prior_modalities`, `prior_count`, `prior_max_age_years`.
-- `PriorSelector` service; `study_route_jobs` with unique keys for idempotency.
-- `routing_log.priority` / `not_before` so priors never delay current exams.
+### Phase 6 — Prior routing rules ✅
+- Rule settings `prior_count`, `prior_modalities`, `prior_max_age_years`,
+  `prior_description_pattern` (API + rule editor UI, validated on save).
+- `study_rule_matches`: the first time a rule × destination matches a study, (1) companion
+  objects (SR/KO/PR/DOC/OT) that arrived before the first image are caught up, and
+  (2) a `prior_route_requests` row is created. All routing decisions for an instance run in
+  one transaction, serialised per study with an advisory lock.
+- `PriorRoutingService` (driven by the queue processor) selects the N most recent
+  qualifying priors and enqueues them — direct: per-instance at priority 200 (current
+  exams are 100 and are always sent first); remote: one published study route per prior.
+  Priors delivered within `PRIOR_RESEND_AFTER_DAYS` are not resent. Every selection is
+  recorded in `prior_route_items`.
+- Safety: no priors for patients without a PatientID or with unresolved identity conflicts.
+- Verified: new MG (+ CAD SR sent first) → 5 MG/US priors to a direct PACS and a remote
+  agent (24/24 instances each, no duplicates, currents before priors); exclusions by count,
+  modality, look-back and description; resend window; conflict skip → resolve → retry;
+  missing-ID skip; manual trigger; imported history used as priors.
+- Found and fixed while testing: EF retrying execution strategy rejected user transactions
+  (now wrapped in the strategy), and parallel confirms of one study could queue a
+  companion object twice (now serialised per study).
 
 ### Phase 7 — HL7 order-triggered priors
 - MLLP listener (ORM^O01 / OMI^O23), `orders` table, procedure-code → modality map,

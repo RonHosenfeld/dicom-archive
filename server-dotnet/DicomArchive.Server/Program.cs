@@ -41,6 +41,7 @@ builder.Services.AddAuthorizationBuilder()
 builder.Services.AddSingleton(RoutingOptions.FromConfiguration(builder.Configuration));
 builder.Services.AddSingleton<RoutingQueueSignal>();
 builder.Services.AddScoped<RouterService>();
+builder.Services.AddScoped<PriorRoutingService>();
 builder.Services.AddSingleton<StorageVolumeRegistry>();
 builder.Services.AddScoped<StorageService>();
 builder.Services.AddHostedService<QueueProcessorService>();
@@ -88,5 +89,6 @@ DicomHeaderEndpoints.Map(app);
 MetricsEndpoints.Map(app);
 TestPacsEndpoints.Map(app);
 ImportEndpoints.Map(app);
+PriorEndpoints.Map(app);
 
 app.Run();
