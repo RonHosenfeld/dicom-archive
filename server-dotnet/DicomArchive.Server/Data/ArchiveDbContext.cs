@@ -6,6 +6,7 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
 {
     public DbSet<Patient> Patients => Set<Patient>();
     public DbSet<Exam> Exams => Set<Exam>();
+    public DbSet<PatientIdentityConflict> IdentityConflicts => Set<PatientIdentityConflict>();
     public DbSet<Series> Series => Set<Series>();
     public DbSet<Instance> Instances => Set<Instance>();
     public DbSet<AeDestination> AeDestinations => Set<AeDestination>();
@@ -23,6 +24,8 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.ToTable("patients");
             e.Property(p => p.Id).HasColumnName("id");
             e.Property(p => p.PatientId).HasColumnName("patient_id");
+            e.Property(p => p.Issuer).HasColumnName("issuer");
+            e.Property(p => p.IdMissing).HasColumnName("id_missing");
             e.Property(p => p.Name).HasColumnName("name");
             e.Property(p => p.BirthDate).HasColumnName("birth_date");
             e.Property(p => p.Sex).HasColumnName("sex");
@@ -41,6 +44,7 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(x => x.Accession).HasColumnName("accession");
             e.Property(x => x.Description).HasColumnName("description");
             e.Property(x => x.Modality).HasColumnName("modality");
+            e.Property(x => x.Modalities).HasColumnName("modalities");
             e.Property(x => x.ReferringPhysician).HasColumnName("referring_physician");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.HasOne(x => x.Patient).WithMany(p => p.Exams).HasForeignKey(x => x.PatientId);
@@ -57,6 +61,7 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(s => s.SeriesDate).HasColumnName("series_date");
             e.Property(s => s.BodyPart).HasColumnName("body_part");
             e.Property(s => s.Description).HasColumnName("description");
+            e.Property(s => s.Modality).HasColumnName("modality");
             e.Property(s => s.Laterality).HasColumnName("laterality");
             e.Property(s => s.ViewPosition).HasColumnName("view_position");
             e.Property(s => s.CreatedAt).HasColumnName("created_at");
@@ -174,6 +179,23 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(r => r.ResendAfterAck).HasColumnName("resend_after_ack");
             e.HasOne(r => r.Rule).WithMany().HasForeignKey(r => r.RuleId);
             e.HasOne(r => r.Destination).WithMany().HasForeignKey(r => r.DestinationId);
+        });
+
+        // ── patient_identity_conflicts ──
+        modelBuilder.Entity<PatientIdentityConflict>(e =>
+        {
+            e.ToTable("patient_identity_conflicts");
+            e.Property(c => c.Id).HasColumnName("id");
+            e.Property(c => c.PatientId).HasColumnName("patient_id");
+            e.Property(c => c.StudyUid).HasColumnName("study_uid");
+            e.Property(c => c.InstanceUid).HasColumnName("instance_uid");
+            e.Property(c => c.Field).HasColumnName("field");
+            e.Property(c => c.ExistingValue).HasColumnName("existing_value");
+            e.Property(c => c.IncomingValue).HasColumnName("incoming_value");
+            e.Property(c => c.SendingAe).HasColumnName("sending_ae");
+            e.Property(c => c.DetectedAt).HasColumnName("detected_at");
+            e.Property(c => c.Resolved).HasColumnName("resolved");
+            e.HasOne(c => c.Patient).WithMany().HasForeignKey(c => c.PatientId);
         });
 
         // ── agents ──

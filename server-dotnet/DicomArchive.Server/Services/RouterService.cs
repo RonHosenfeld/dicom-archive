@@ -46,8 +46,14 @@ public class RouterService(
     public async Task<int> EvaluateAndQueueAsync(
         int instanceId, string modality, string sendingAe,
         string receivingAe, string bodyPart,
-        string studyUid = "", string studyDescription = "", string referringPhysician = "")
+        string studyUid = "", string studyDescription = "", string referringPhysician = "",
+        IReadOnlyCollection<string>? studyModalities = null)
     {
+        // A rule's modality matches the instance's own (series) modality or any modality
+        // in its study, so a CAD SR / KO in an MG study travels with the MG rule, and MG
+        // images still match when a non-image object happened to arrive first.
+        var modalities = (studyModalities ?? []).Append(modality).Where(m => m != "").Distinct().ToArray();
+
         using var activity = ActivitySource.StartActivity("EvaluateRules");
         activity?.SetTag("instance.id",    instanceId);
         activity?.SetTag("instance.modality", modality);
@@ -59,7 +65,7 @@ public class RouterService(
         // Phase 1: SQL-level exact-match filtering
         var candidateRules = await db.RoutingRules
             .Where(r => r.Enabled && r.OnReceive)
-            .Where(r => r.MatchModality    == null || r.MatchModality    == modality)
+            .Where(r => r.MatchModality    == null || modalities.Contains(r.MatchModality))
             .Where(r => r.MatchAeTitle     == null || r.MatchAeTitle     == sendingAe)
             .Where(r => r.MatchReceivingAe == null || r.MatchReceivingAe == receivingAe)
             .Where(r => r.MatchBodyPart    == null || r.MatchBodyPart    == bodyPart)

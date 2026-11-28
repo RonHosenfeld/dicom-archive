@@ -281,6 +281,52 @@ and `dead` routes. Remote routes: `waiting` (study still arriving) → `publishe
 
 ---
 
+### Patient identity (multi-site)
+
+Patients are identified by **PatientID + issuer** (assigning authority), never by
+PatientID alone. The issuer comes from the image's `(0010,0021) Issuer of Patient ID`,
+or from the agent's `DEFAULT_PATIENT_ID_ISSUER` when the modality does not send one.
+Give each site / MRN domain its own issuer so identical MRNs from different hospitals
+stay separate.
+
+- Instances with no PatientID are **not** merged: each such study gets its own
+  placeholder patient (`patient_id = UNKNOWN`, `id_missing = true`). On upgrade, the old
+  shared `UNKNOWN` patient is split automatically, one placeholder per study.
+- Birth date and sex are captured. A mismatch for an existing patient, or a study that
+  arrives under a different patient than it was first filed under, is recorded in
+  `patient_identity_conflicts` and listed at `GET /api/identity-conflicts`
+  (resolve with `POST /api/identity-conflicts/{id}/resolve`). The study is never
+  silently moved. Prior routing will skip patients with unresolved conflicts.
+
+**Adding an issuer to an existing install:** patients ingested before you set
+`DEFAULT_PATIENT_ID_ISSUER` have an empty issuer, so new studies would be filed under a
+separate patient. Assign the issuer to the legacy records once, per site, before
+restarting the agent with the new setting, for example:
+
+```sql
+UPDATE patients p SET issuer = 'SITE_A'
+WHERE p.issuer = '' AND NOT p.id_missing
+  AND EXISTS (SELECT 1 FROM exams e JOIN series s ON s.exam_id = e.id
+              JOIN instances i ON i.series_id = s.id
+              WHERE e.patient_id = p.id AND i.receiving_ae = 'SITE_A_AGENT_AE');
+```
+
+### Modalities
+
+Each series stores its own modality, and each exam stores `modalities` (every modality
+in the study) as well as a primary `modality`. Non-image objects (SR, KO, PR, DOC, OT)
+never set the primary modality, so a CAD report that arrives first no longer labels a
+mammogram as `SR`. A rule's **Modality** matches the instance's own modality *or* any
+modality already in its study, so CAD SRs, key objects and presentation states travel
+with an `MG` rule. (An object that arrives before any image of the study is evaluated
+against what the study contains at that moment; study-level routing in the prior-routing
+phase removes this edge case.)
+
+The agent accepts non-image storage objects (SR, KO, PR, encapsulated PDF/CDA, raw
+data, waveforms); only image objects are required to carry pixel data.
+
+---
+
 ## 6. Starting the System
 
 ### Start all services
