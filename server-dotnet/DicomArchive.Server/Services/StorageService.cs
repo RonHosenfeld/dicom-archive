@@ -7,7 +7,7 @@ namespace DicomArchive.Server.Services;
 /// Retrieves DICOM blobs from the configured storage backend into a local
 /// temp file for routing. Mirrors the logic in agent/storage.py.
 /// </summary>
-public class StorageService(IConfiguration config, ILogger<StorageService> logger)
+public class StorageService(IConfiguration config, StorageVolumeRegistry volumes, ILogger<StorageService> logger)
 {
     private readonly string _backend = config["STORAGE_BACKEND"] ?? "local";
     private readonly string _localBase = config["LOCAL_STORAGE_PATH"] ?? "./received";
@@ -72,6 +72,9 @@ public class StorageService(IConfiguration config, ILogger<StorageService> logge
         string? expectedSha256 = null, long? expectedBytes = null,
         CancellationToken ct = default)
     {
+        if (StorageVolumeRegistry.IsVolumeKey(blobKey))
+            throw new InvalidOperationException($"Storage volumes are read-only: {blobKey}");
+
         using var hashing = new HashingReadStream(body);
 
         switch (_backend.ToLower())
@@ -145,8 +148,19 @@ public class StorageService(IConfiguration config, ILogger<StorageService> logge
         return new StoredBlob(actual, hashing.BytesRead);
     }
 
+    /// <summary>
+    /// Filesystem path for a blob that lives on local disk: either under
+    /// LOCAL_STORAGE_PATH, or — for <c>volume://</c> keys written by the bulk
+    /// importer — inside a registered read-only storage volume.
+    /// </summary>
     private string ResolveLocalPath(string blobKey) =>
-        Path.Combine(_localBase, blobKey.Replace('/', Path.DirectorySeparatorChar));
+        StorageVolumeRegistry.IsVolumeKey(blobKey)
+            ? volumes.ResolvePath(blobKey)
+            : Path.Combine(_localBase, blobKey.Replace('/', Path.DirectorySeparatorChar));
+
+    /// <summary>Volume keys are always local files, whatever the primary backend is.</summary>
+    private bool IsLocal(string blobKey) =>
+        StorageVolumeRegistry.IsVolumeKey(blobKey) || _backend.Equals("local", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Returns the permanent retrieval URI for a stored blob.
@@ -154,6 +168,9 @@ public class StorageService(IConfiguration config, ILogger<StorageService> logge
     /// </summary>
     public string GetBlobUri(string blobKey)
     {
+        if (StorageVolumeRegistry.IsVolumeKey(blobKey))
+            return ResolveLocalPath(blobKey);
+
         switch (_backend.ToLower())
         {
             case "local":
@@ -179,7 +196,7 @@ public class StorageService(IConfiguration config, ILogger<StorageService> logge
     /// </summary>
     public string? TryGetLocalPath(string blobKey)
     {
-        if (!_backend.Equals("local", StringComparison.OrdinalIgnoreCase)) return null;
+        if (!IsLocal(blobKey)) return null;
         var path = Path.GetFullPath(ResolveLocalPath(blobKey));
         return File.Exists(path) ? path : null;
     }
@@ -190,7 +207,7 @@ public class StorageService(IConfiguration config, ILogger<StorageService> logge
     /// </summary>
     public async Task<(Stream Stream, long? Length)> OpenReadAsync(string blobKey, CancellationToken ct = default)
     {
-        switch (_backend.ToLower())
+        switch (IsLocal(blobKey) ? "local" : _backend.ToLower())
         {
             case "local":
             {
@@ -234,7 +251,7 @@ public class StorageService(IConfiguration config, ILogger<StorageService> logge
         var direct = TryGetLocalPath(blobKey);
         if (direct is not null)
             return new LocalBlobFile(direct, isTemporary: false);
-        if (_backend.Equals("local", StringComparison.OrdinalIgnoreCase))
+        if (IsLocal(blobKey))
             throw new FileNotFoundException($"Blob not found: {ResolveLocalPath(blobKey)}");
         return new LocalBlobFile(await FetchToTempAsync(blobKey), isTemporary: true);
     }
@@ -243,7 +260,7 @@ public class StorageService(IConfiguration config, ILogger<StorageService> logge
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"dcm_{Guid.NewGuid():N}.dcm");
 
-        switch (_backend.ToLower())
+        switch (IsLocal(blobKey) ? "local" : _backend.ToLower())
         {
             case "local":
                 await FetchLocalAsync(blobKey, tmp);

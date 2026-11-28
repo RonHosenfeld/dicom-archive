@@ -249,6 +249,53 @@ public static class SchemaInitializer
         -- Prior lookup: a patient's studies newest-first
         CREATE INDEX IF NOT EXISTS idx_exams_patient_date ON exams(patient_id, study_date DESC);
 
+        -- ── In-place catalog of pre-existing DICOM trees (bulk import) ──
+        CREATE TABLE IF NOT EXISTS storage_volumes (
+            id          SERIAL PRIMARY KEY,
+            name        TEXT NOT NULL UNIQUE,
+            root_path   TEXT NOT NULL,
+            description TEXT,
+            created_at  TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS import_jobs (
+            id              SERIAL PRIMARY KEY,
+            volume_id       INTEGER NOT NULL REFERENCES storage_volumes(id) ON DELETE CASCADE,
+            sub_path        TEXT NOT NULL DEFAULT '',
+            default_issuer  TEXT NOT NULL DEFAULT '',
+            compute_sha256  BOOLEAN NOT NULL DEFAULT FALSE,
+            workers         INTEGER NOT NULL DEFAULT 8,
+            status          TEXT NOT NULL DEFAULT 'queued',
+            files_seen      BIGINT NOT NULL DEFAULT 0,
+            files_skipped   BIGINT NOT NULL DEFAULT 0,
+            files_indexed   BIGINT NOT NULL DEFAULT 0,
+            files_duplicate BIGINT NOT NULL DEFAULT 0,
+            files_not_dicom BIGINT NOT NULL DEFAULT 0,
+            files_failed    BIGINT NOT NULL DEFAULT 0,
+            bytes_indexed   BIGINT NOT NULL DEFAULT 0,
+            current_path    TEXT,
+            last_error      TEXT,
+            created_at      TIMESTAMPTZ DEFAULT NOW(),
+            started_at      TIMESTAMPTZ,
+            finished_at     TIMESTAMPTZ,
+            updated_at      TIMESTAMPTZ
+        );
+        CREATE TABLE IF NOT EXISTS import_files (
+            id           BIGSERIAL PRIMARY KEY,
+            volume_id    INTEGER NOT NULL REFERENCES storage_volumes(id) ON DELETE CASCADE,
+            job_id       INTEGER REFERENCES import_jobs(id) ON DELETE SET NULL,
+            dir_path     TEXT NOT NULL,
+            rel_path     TEXT NOT NULL,
+            size_bytes   BIGINT,
+            mtime        TIMESTAMPTZ,
+            status       TEXT NOT NULL,
+            instance_uid TEXT,
+            error        TEXT,
+            processed_at TIMESTAMPTZ DEFAULT NOW(),
+            UNIQUE (volume_id, rel_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_import_files_dir ON import_files(volume_id, dir_path);
+        CREATE INDEX IF NOT EXISTS idx_import_files_job_status ON import_files(job_id, status);
+
         -- Trigram extension + indexes for fast ILIKE searches
         CREATE EXTENSION IF NOT EXISTS pg_trgm;
 

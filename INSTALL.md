@@ -340,6 +340,57 @@ data, waveforms); only image objects are required to carry pixel data.
 
 ---
 
+### Cataloging an existing archive in place (bulk import)
+
+Pre-existing `.dcm` trees — an old PACS export, a NAS full of files that never went
+through an agent — can be indexed **without copying them**. The server reads only each
+file's DICOM header; the files stay where they are and are served, viewed and routed
+from that location. Imports never trigger routing rules.
+
+1. Make the tree visible to the server read-only, under a directory listed in
+   `IMPORT_ALLOWED_ROOTS` (Compose default: `/import`). In `docker-compose.yml`:
+   ```yaml
+   volumes:
+     - /mnt/nas/old-pacs:/import/old-pacs:ro
+   ```
+   The server user (uid 1654) needs read access to the files.
+2. Register it as a storage volume:
+   ```bash
+   curl -X POST http://localhost:8080/api/storage-volumes -H 'Content-Type: application/json' \
+        -d '{"name":"OLD_PACS","root_path":"/import/old-pacs","description":"2012-2023 PACS export"}'
+   ```
+3. Start an import job. `default_issuer` is the patient-ID issuer for files that do not
+   carry `(0010,0021)` — use the same value the live agent for that site uses
+   (`DEFAULT_PATIENT_ID_ISSUER`) so priors and new exams land on the same patient.
+   ```bash
+   curl -X POST http://localhost:8080/api/import-jobs -H 'Content-Type: application/json' \
+        -d '{"volume":"OLD_PACS","default_issuer":"SITE_A","workers":16}'
+   ```
+   Optional: `"sub_path":"2019"` to crawl part of the volume, `"compute_sha256":true` to
+   hash every file while indexing (reads every byte — much slower on a large archive).
+4. Watch progress: `GET /api/import-jobs/{id}` (counts, files/second, current directory).
+   `POST /api/import-jobs/{id}/pause`, `/resume`, `/cancel`. A job interrupted by a restart
+   resumes automatically about two minutes later.
+5. Review what was not indexed: `GET /api/import-jobs/{id}/files?status=failed`
+   (`duplicate`, `not_dicom` likewise), and identity conflicts at
+   `GET /api/identity-conflicts`.
+
+**Outcomes per file:** `indexed`; `duplicate` (its SOP Instance UID is already archived —
+the existing copy is kept and the location is reported); `not_dicom` (no DICOM signature,
+or a DICOMDIR); `failed` (unreadable or missing UIDs). Hidden files and symbolic links
+are not followed.
+
+**Re-running** a job on the same volume only examines new or changed files (size and
+modification time are compared with the previous scan) and retries earlier failures, so
+it can be scheduled to pick up files added to the tree later.
+
+**Throughput** is dominated by file-open latency, not file size, because pixel data is
+skipped. On local disk the importer measured roughly 2,000–4,600 files/s; on a NAS expect
+hundreds to a few thousand files/s depending on latency and `workers` — on the order of
+1–10 hours per million files, and the job can be paused during clinical hours.
+
+---
+
 ## 6. Starting the System
 
 ### Start all services

@@ -71,10 +71,19 @@ Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /
 - Agent download endpoint no longer leaks a temp file per instance; the agent's pull
   engine sends from the file instead of decoding it into memory, and cleans its temp dirs.
 
-### Phase 5 — In-place catalog of existing files
-- `BackfillIndexer` background service: header-only parse (`FileReadOption.SkipLargeTags`),
-  `blob_key` = path relative to the storage root, COPY-batched upserts, resumable
-  checkpoint table, routing suppressed. SHA-256 computed later by a fixity job.
+### Phase 5 — In-place catalog of existing files ✅
+- Read-only **storage volumes** (`storage_volumes`, restricted to `IMPORT_ALLOWED_ROOTS`);
+  imported instances use `volume://NAME/relative/path` blob keys, resolved by
+  `StorageService`, so download, WADO, header view and routing work unchanged.
+- `ImportService`: walker → N header parsers (`FileReadOption.SkipLargeTags`) → batch
+  writer (binary COPY into a temp table, set-based upserts with the Phase 3 identity,
+  modality and conflict rules). Routing is never evaluated for imports.
+- `import_files` records every file's outcome (indexed / duplicate / not_dicom / failed)
+  and is the checkpoint for pause/resume, crash recovery and incremental re-scans.
+- Verified on synthetic archives of 3.5k, 35k and 59k files: exact outcome accounting
+  through pause, resume and SIGKILL of the server; ~2,000–4,600 files/s on local disk.
+- Not yet: a periodic fixity job that hashes / re-verifies instances with `sha256 IS NULL`;
+  detection of files deleted from a volume after import.
 
 ### Phase 6 — Prior routing rules
 - Rule columns `prior_modalities`, `prior_count`, `prior_max_age_years`.
