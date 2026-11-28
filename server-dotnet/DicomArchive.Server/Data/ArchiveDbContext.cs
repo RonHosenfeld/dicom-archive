@@ -187,6 +187,8 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(a => a.LastSeen).HasColumnName("last_seen");
             e.Property(a => a.InstancesReceived).HasColumnName("instances_received");
             e.Property(a => a.ListenPort).HasColumnName("listen_port");
+            e.Property(a => a.StagingBacklog).HasColumnName("staging_backlog");
+            e.Property(a => a.StagingOldestSeconds).HasColumnName("staging_oldest_seconds");
         });
     }
 }

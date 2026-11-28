@@ -4,8 +4,8 @@ agent.py — DICOM Archive Edge Agent
 Accepts DICOM C-STORE associations from any modality (optimised for mammography).
 For each received instance:
   1. Validates it is a real DICOM file with pixel data
-  2. Checksums it (SHA-256) — lossless verification
-  3. Saves to local staging directory
+  2. Checksums the exact bytes received (SHA-256) — lossless verification
+  3. Durably stages them (fsync) BEFORE answering the modality with success
   4. Enqueues for 3-step upload handshake with the cloud server:
      ① POST /ingest/prepare   → get upload URL + instance_id
      ② PUT  .dcm to blob      → direct upload via pre-signed URL
@@ -20,7 +20,7 @@ pre-signed URLs / SAS tokens for maximum throughput with parallel workers.
 import os
 import sys
 import logging
-import tempfile
+import hashlib
 import shutil
 import asyncio
 import threading
@@ -38,7 +38,7 @@ import pydicom
 from pynetdicom import AE, evt, AllStoragePresentationContexts, ALL_TRANSFER_SYNTAXES
 from pynetdicom.sop_class import Verification
 
-from uploader import UploadEngine, sha256_of_file
+from uploader import UploadEngine, stage_instance
 from pull_engine import PullEngine
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -147,9 +147,15 @@ def _heartbeat_loop(interval: int = 60):
             time.sleep(interval)
             delta = _counter["since_last"]
             _counter["since_last"] = 0
+            backlog, oldest_age = upload_engine.backlog() if upload_engine else (0, 0)
+            if backlog:
+                logger.warning("Staging backlog: %d instance(s) not yet stored on server "
+                               "(oldest %ds)", backlog, oldest_age)
             result = _server_post("/ingest/heartbeat", {
-                "ae_title":        AE_TITLE,
-                "instances_delta": delta,
+                "ae_title":               AE_TITLE,
+                "instances_delta":        delta,
+                "staging_backlog":        backlog,
+                "staging_oldest_seconds": oldest_age,
             }, label="heartbeat")
             if result is None:
                 register_with_server()
@@ -163,7 +169,7 @@ _instance_counter = {"since_last": 0}
 
 # ── DICOM validation ──────────────────────────────────────────────────────────
 
-def validate(ds, path: str) -> tuple[bool, str]:
+def validate(ds, size: int) -> tuple[bool, str]:
     for tag in ("SOPInstanceUID", "StudyInstanceUID", "SeriesInstanceUID"):
         if not hasattr(ds, tag):
             return False, f"Missing {tag}"
@@ -172,7 +178,6 @@ def validate(ds, path: str) -> tuple[bool, str]:
         return False, "No PixelData"
 
     if MAX_BYTES > 0:
-        size = Path(path).stat().st_size
         if size > MAX_BYTES:
             return False, f"File {size} bytes exceeds limit {MAX_BYTES}"
 
@@ -191,37 +196,38 @@ def validate(ds, path: str) -> tuple[bool, str]:
 def handle_store(event):
     """
     Called for every C-STORE request received.
-    Validates, checksums, saves to local staging, and enqueues for async upload.
+
+    The modality is only told "success" once the instance is durably staged
+    (fsync'd .dcm + metadata sidecar). From that point the staging directory
+    is the source of truth until the server confirms the instance is stored.
     """
-    ds          = event.dataset
-    ds.file_meta = event.file_meta
-    sending_ae  = event.assoc.requestor.ae_title.strip()
-
-    instance_uid = str(ds.SOPInstanceUID)
-    logger.info(f"Receiving  {instance_uid}  from  [{sending_ae}]")
-
-    # Write to a temp file first (we want the raw bytes exactly as received)
-    tmp_dir  = tempfile.mkdtemp(prefix="dcm_ingest_")
-    tmp_path = os.path.join(tmp_dir, f"{instance_uid}.dcm")
+    sending_ae = event.assoc.requestor.ae_title.strip()
+    instance_uid = "UNKNOWN"
+    raw = None
 
     try:
-        pydicom.dcmwrite(tmp_path, ds, write_like_original=True)
+        # Exact bytes as received: 128-byte preamble + "DICM" + File Meta + the
+        # dataset exactly as the modality encoded it. Nothing is re-encoded, so
+        # private tags and vendor quirks are archived bit-for-bit.
+        raw = event.encoded_dataset(include_meta=True)
+
+        # Decoded view — used only for validation and indexing metadata.
+        ds = event.dataset
+        ds.file_meta = event.file_meta
+        instance_uid = str(ds.SOPInstanceUID)
+        logger.info(f"Receiving  {instance_uid}  from  [{sending_ae}]")
 
         # ── Validate ──
-        ok, reason = validate(ds, tmp_path)
+        ok, reason = validate(ds, len(raw))
         if not ok:
             logger.error(f"Validation FAILED for {instance_uid}: {reason}")
-            _quarantine(tmp_path, instance_uid, reason)
+            _quarantine_bytes(raw, instance_uid, reason)
             return 0xA700
 
         # ── Checksum ──
-        checksum   = sha256_of_file(tmp_path)
-        size_bytes = Path(tmp_path).stat().st_size
+        checksum   = hashlib.sha256(raw).hexdigest()
+        size_bytes = len(raw)
         logger.info(f"  SHA-256: {checksum}  size: {size_bytes:,} bytes")
-
-        # ── Move to staging directory ──
-        staging_path = str(STAGING_DIR / f"{instance_uid}.dcm")
-        shutil.move(tmp_path, staging_path)
 
         # ── Build metadata for upload handshake ──
         study_date = str(getattr(ds, "StudyDate", "UNKNOWN"))
@@ -254,14 +260,14 @@ def handle_store(event):
             "columns":              int(getattr(ds, "Columns", 0) or 0) or None,
         }
 
-        # ── Enqueue for async upload ──
+        # ── Durably stage (fsync) — only after this may we report success ──
+        stage_instance(STAGING_DIR, instance_uid, raw, metadata)
+
+        # ── Hand to the upload engine (the sweeper is the safety net if this is missed) ──
         if upload_engine and _event_loop:
-            asyncio.run_coroutine_threadsafe(
-                upload_engine.enqueue(staging_path, metadata),
-                _event_loop,
-            )
+            asyncio.run_coroutine_threadsafe(upload_engine.enqueue(instance_uid), _event_loop)
         else:
-            logger.warning("Upload engine not running — file staged at %s", staging_path)
+            logger.warning("Upload engine not running — %s staged for later upload", instance_uid)
 
         _instance_counter["since_last"] += 1
         logger.info(f"  ✓ Staged  {instance_uid}")
@@ -269,20 +275,19 @@ def handle_store(event):
 
     except Exception as e:
         logger.exception(f"Unexpected error processing {instance_uid}: {e}")
-        _quarantine(tmp_path, instance_uid, str(e))
+        if raw is not None:
+            _quarantine_bytes(raw, instance_uid, str(e))
         return 0xA700
 
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
-
-def _quarantine(src_path: str, uid: str, reason: str):
+def _quarantine_bytes(raw: bytes, uid: str, reason: str):
     dest = QUARANTINE / f"{uid}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.dcm"
     try:
-        shutil.move(src_path, dest)
+        dest.write_bytes(raw)
+        dest.with_suffix(".reason.txt").write_text(reason)
         logger.warning(f"  → Quarantined {dest}  reason: {reason}")
     except Exception as e:
-        logger.error(f"  Could not quarantine {src_path}: {e}")
+        logger.error(f"  Could not quarantine {uid}: {e}")
 
 
 # ── C-ECHO handler ────────────────────────────────────────────────────────────
@@ -311,6 +316,7 @@ def run():
         upload_engine = UploadEngine(
             server_url=SERVER_URL,
             api_key=AGENT_API_KEY,
+            staging_dir=STAGING_DIR,
             workers=UPLOAD_WORKERS,
         )
         loop_thread = threading.Thread(
