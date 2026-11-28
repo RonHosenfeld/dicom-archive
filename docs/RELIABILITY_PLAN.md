@@ -20,7 +20,7 @@ Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /
 | 5 | Blob written directly to final path (partial files on crash) | **Fixed — Phase 1** |
 | 6 | Direct routes dead after 3 attempts ~30 s apart; `sending` rows orphaned after crash | **Fixed — Phase 2** |
 | 7 | Remote routes published on the *first* instance → partial studies delivered | **Fixed — Phase 2** |
-| 8 | WADO / download buffer whole files in memory (≈3× object size) | Phase 4 |
+| 8 | WADO / download buffer whole files in memory (≈3× object size) | **Fixed — Phase 4** |
 | 9 | Patient identity = PatientID only (no issuer); `UNKNOWN` bucket merges patients | **Fixed — Phase 3** |
 | 10 | `exams.modality` taken from first instance only | **Fixed — Phase 3** |
 | 12 | Agent quarantined every non-image object (CAD SR, KO, PR) as "No PixelData" | **Fixed — Phase 3** |
@@ -60,8 +60,16 @@ Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /
 - Known edge: an object arriving before any image of its study is matched against the
   study as it exists then — removed by study-level routing in Phase 6.
 
-### Phase 4 — Streaming retrieval
-- Stream blobs from NAS/Azure directly to the response (no temp copy, no buffering).
+### Phase 4 — Streaming retrieval ✅
+- Downloads and WADO-RS stream from storage: local Part 10 files are served by the host
+  directly (sendfile, HTTP Range); everything else is streamed with constant memory.
+  Measured on a 1 GB object: old code 3.75 GB server RSS / 10.2 s for one WADO request;
+  new code 281 MB RSS for three concurrent requests in 1.6 s.
+- Legacy blobs written without the Part 10 preamble are served with it added on the fly.
+- Router and DICOM header viewer read the stored file in place (no NAS → temp copy);
+  fo-dicom reads pixel data on demand during C-STORE.
+- Agent download endpoint no longer leaks a temp file per instance; the agent's pull
+  engine sends from the file instead of decoding it into memory, and cleans its temp dirs.
 
 ### Phase 5 — In-place catalog of existing files
 - `BackfillIndexer` background service: header-only parse (`FileReadOption.SkipLargeTags`),

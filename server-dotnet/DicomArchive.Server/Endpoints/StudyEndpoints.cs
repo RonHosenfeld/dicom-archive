@@ -110,16 +110,13 @@ public static class StudyEndpoints
     static async Task<IResult> DownloadInstance(
         ArchiveDbContext db,
         DicomArchive.Server.Services.StorageService storage,
-        string instanceUid)
+        ILogger<Program> logger,
+        string instanceUid,
+        CancellationToken ct)
     {
-        var inst = await db.Instances.FirstOrDefaultAsync(i => i.InstanceUid == instanceUid);
+        var inst = await db.Instances.AsNoTracking().FirstOrDefaultAsync(i => i.InstanceUid == instanceUid, ct);
         if (inst is null) return Results.NotFound();
-
-        var path = await storage.FetchToTempAsync(inst.BlobKey);
-        var bytes = await File.ReadAllBytesAsync(path);
-        File.Delete(path);
-
-        return Results.File(bytes, "application/dicom", $"{instanceUid}.dcm");
+        return await DicomBlobResults.FileAsync(storage, logger, inst.BlobKey, $"{instanceUid}.dcm", ct);
     }
 
     /// <summary>

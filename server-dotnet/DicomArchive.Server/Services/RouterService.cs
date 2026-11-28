@@ -353,16 +353,27 @@ public class RouterService(
     private async Task SendChunkAsync(ArchiveDbContext db, AeDestination dest,
         List<RoutingLogEntry> chunk, CancellationToken ct)
     {
-        var prepared = new List<(RoutingLogEntry Entry, DicomFile File, string TempPath)>();
+        // Local backend: fo-dicom reads the stored file in place, and with ReadLargeOnDemand
+        // pixel data is streamed from disk during the C-STORE rather than loaded up front.
+        // Remote backends download to a temp file that is removed after the chunk.
+        var prepared = new List<(RoutingLogEntry Entry, DicomFile File, LocalBlobFile Blob)>();
         try
         {
             foreach (var entry in chunk)
             {
                 try
                 {
-                    var localPath = await storage.FetchToTempAsync(entry.Instance!.BlobKey);
-                    var dicomFile = await DicomFile.OpenAsync(localPath);
-                    prepared.Add((entry, dicomFile, localPath));
+                    var blob = await storage.GetLocalFileAsync(entry.Instance!.BlobKey);
+                    try
+                    {
+                        var dicomFile = await DicomFile.OpenAsync(blob.Path, FileReadOption.ReadLargeOnDemand);
+                        prepared.Add((entry, dicomFile, blob));
+                    }
+                    catch
+                    {
+                        blob.Dispose();
+                        throw;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -401,10 +412,8 @@ public class RouterService(
         }
         finally
         {
-            foreach (var (_, _, tempPath) in prepared)
-            {
-                try { File.Delete(tempPath); } catch { /* best effort */ }
-            }
+            foreach (var (_, _, blob) in prepared)
+                blob.Dispose();
         }
     }
 

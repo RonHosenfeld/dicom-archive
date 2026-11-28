@@ -568,13 +568,16 @@ public static class IngestEndpoints
     static async Task<IResult> DownloadInstance(
         ArchiveDbContext db,
         DicomArchive.Server.Services.StorageService storage,
-        string instanceUid)
+        ILogger<Program> logger,
+        string instanceUid,
+        CancellationToken ct)
     {
-        var instance = await db.Instances.FirstOrDefaultAsync(i => i.InstanceUid == instanceUid);
+        var instance = await db.Instances.AsNoTracking()
+            .FirstOrDefaultAsync(i => i.InstanceUid == instanceUid && i.Status == "stored", ct);
         if (instance is null) return Results.NotFound(new { error = "Instance not found" });
 
-        var localPath = await storage.FetchToTempAsync(instance.BlobKey);
-        return Results.File(localPath, "application/dicom", $"{instanceUid}.dcm");
+        // Streams from storage (previously copied to a temp file that was never deleted).
+        return await DicomBlobResults.FileAsync(storage, logger, instance.BlobKey, $"{instanceUid}.dcm", ct);
     }
 
     // ── Remote routing acknowledgment ────────────────────────────────────────────
