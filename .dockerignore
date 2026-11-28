@@ -1,0 +1,12 @@
+.git
+**/bin
+**/obj
+**/.vs
+data
+**/__pycache__
+**/*.pyc
+**/staging
+**/quarantine
+**/received
+.env
+agent/.env

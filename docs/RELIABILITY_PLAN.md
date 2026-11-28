@@ -21,8 +21,10 @@ Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /
 | 6 | Direct routes dead after 3 attempts ~30 s apart; `sending` rows orphaned after crash | **Fixed — Phase 2** |
 | 7 | Remote routes published on the *first* instance → partial studies delivered | **Fixed — Phase 2** |
 | 8 | WADO / download buffer whole files in memory (≈3× object size) | Phase 4 |
-| 9 | Patient identity = PatientID only (no issuer); `UNKNOWN` bucket merges patients | Phase 3 |
-| 10 | `exams.modality` taken from first instance only | Phase 3 |
+| 9 | Patient identity = PatientID only (no issuer); `UNKNOWN` bucket merges patients | **Fixed — Phase 3** |
+| 10 | `exams.modality` taken from first instance only | **Fixed — Phase 3** |
+| 12 | Agent quarantined every non-image object (CAD SR, KO, PR) as "No PixelData" | **Fixed — Phase 3** |
+| 13 | `docker-compose.yml` deployed the legacy Python server | **Fixed — Phase 3** |
 | 11 | Queue claim not safe across multiple server instances | **Fixed — Phase 2** |
 
 ## Phases
@@ -48,10 +50,15 @@ Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /
   are de-duplicated by a partial unique index.
 - Replace fire-and-forget `Task.Run` on scoped services with a singleton queue signal.
 
-### Phase 3 — Identity & metadata
+### Phase 3 — Identity & metadata ✅
 - Issuer of Patient ID on `patients`; stop merging `UNKNOWN`.
 - `exams.modalities TEXT[]` (union of all instance modalities).
 - `exams(patient_id, study_date DESC)` index.
+- `patient_identity_conflicts` (DOB / sex mismatch, study claimed by two patients) with
+  `GET /api/identity-conflicts`; prior routing must exclude unresolved patients.
+- Agent accepts non-image storage objects; Compose deploys the .NET server.
+- Known edge: an object arriving before any image of its study is matched against the
+  study as it exists then — removed by study-level routing in Phase 6.
 
 ### Phase 4 — Streaming retrieval
 - Stream blobs from NAS/Azure directly to the response (no temp copy, no buffering).

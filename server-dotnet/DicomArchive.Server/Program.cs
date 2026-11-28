@@ -43,6 +43,7 @@ builder.Services.AddSingleton<RoutingQueueSignal>();
 builder.Services.AddScoped<RouterService>();
 builder.Services.AddScoped<StorageService>();
 builder.Services.AddHostedService<QueueProcessorService>();
+builder.Services.AddHealthChecks().AddCheck<StorageHealthCheck>("storage");
 builder.Services.AddHttpClient();
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
 builder.Services.ConfigureHttpJsonOptions(o =>
@@ -58,7 +59,10 @@ var app = builder.Build();
 app.UseCors();
 app.UseDefaultFiles();
 app.UseStaticFiles();   // serves wwwroot/index.html
-app.MapDefaultEndpoints(); // Aspire health + liveness probes
+app.MapDefaultEndpoints(); // Aspire health + liveness probes (Development only)
+// Container / load-balancer readiness in every environment: database reachable and
+// storage writable. Returns only Healthy/Unhealthy, no details.
+app.MapHealthChecks("/healthz");
 app.UseAuthentication();
 app.UseAuthorization();
 

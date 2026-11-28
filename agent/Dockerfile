@@ -12,10 +12,10 @@ COPY *.py ./
 # DICOM port
 EXPOSE 11112
 
-# Volumes for local storage and quarantine
-VOLUME ["/data/received", "/data/quarantine"]
+# Durable staging queue and quarantine
+VOLUME ["/data/staging", "/data/quarantine"]
 
-ENV LOCAL_STORAGE_PATH=/data/received
+ENV STAGING_PATH=/data/staging
 ENV QUARANTINE_PATH=/data/quarantine
 
 CMD ["python", "agent.py"]

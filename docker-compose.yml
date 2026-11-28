@@ -1,11 +1,12 @@
-version: "3.9"
-
 services:
 
   # ── Ingest agent — accepts DICOM C-STORE from modalities ────────────────────
   # Runs on the hospital LAN. Has NO direct database access and NO cloud
   # storage credentials. All metadata writes go through the server API.
-  # File uploads use pre-signed URLs / SAS tokens from the server.
+  #
+  # ./data/staging is the agent's durable queue: every received instance is
+  # fsync'd here before the modality is told "success" and stays until the
+  # server confirms it stored. Keep it on persistent local disk.
   agent:
     build: ./agent
     restart: unless-stopped
@@ -17,29 +18,45 @@ services:
     env_file:
       - ./agent/.env
     environment:
+      # These override agent/.env so paths always land on the mounted volumes
       SERVER_URL: http://server:8080
       AGENT_API_KEY: ${AGENT_API_KEY:?Set AGENT_API_KEY in your environment}
       STAGING_PATH: /data/staging
+      QUARANTINE_PATH: /data/quarantine
       UPLOAD_WORKERS: 4
     depends_on:
       server:
-        condition: service_started
+        condition: service_healthy
 
-  # ── Server — REST API + Web UI + Routing engine ──────────────────────────────
+  # ── Server (.NET) — REST API, Web UI, WADO-RS, routing engine ───────────────
+  # The legacy Python server in ./server is kept for reference only.
   server:
-    build: ./server
+    build:
+      context: .
+      dockerfile: server-dotnet/DicomArchive.Server/Dockerfile
     restart: unless-stopped
+    # Runs as the image's non-root user. The storage directory must be writable
+    # by this uid/gid (see INSTALL.md); /healthz stays unhealthy until it is.
+    user: "${ARCHIVE_UID:-1654}:${ARCHIVE_GID:-1654}"
     ports:
       - "8080:8080"        # Web UI + API — expose to internal network only
     volumes:
-      - ./data/received:/data/received   # local storage backend (if used)
+      # Archive storage: a local directory or a NAS mount on the host (NFS/SMB)
+      - ${ARCHIVE_STORAGE_PATH:-./data/received}:/data/received
     environment:
-      DATABASE_URL: postgresql://dicom:changeme@postgres:5432/dicom_archive
+      ConnectionStrings__dicom-archive: "Host=postgres;Port=5432;Database=dicom_archive;Username=dicom;Password=${POSTGRES_PASSWORD:-changeme}"
       STORAGE_BACKEND: local
       LOCAL_STORAGE_PATH: /data/received
-      SERVER_HOST: 0.0.0.0
-      SERVER_PORT: 8080
       AGENT_API_KEY: ${AGENT_API_KEY:?Set AGENT_API_KEY in your environment}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10737418240}
+      ROUTING_MAX_ATTEMPTS: ${ROUTING_MAX_ATTEMPTS:-30}
+      REMOTE_STABILITY_SECONDS: ${REMOTE_STABILITY_SECONDS:-120}
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     depends_on:
       postgres:
         condition: service_healthy
@@ -51,7 +68,7 @@ services:
     environment:
       POSTGRES_DB:       dicom_archive
       POSTGRES_USER:     dicom
-      POSTGRES_PASSWORD: changeme
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
     volumes:
       - pgdata:/var/lib/postgresql/data
     # No published port — only accessible to the server container

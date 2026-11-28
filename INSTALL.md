@@ -149,7 +149,9 @@ See [Section 5](#5-configuration).
 ### Step 3 — Create the data directories
 
 ```bash
-mkdir -p data/received data/quarantine
+mkdir -p data/received data/staging data/quarantine
+# The .NET server runs as a non-root user (uid/gid 1654) and must be able to write the archive
+sudo chown 1654:1654 data/received
 ```
 
 These are mounted into the containers as volumes:
@@ -157,24 +159,35 @@ These are mounted into the containers as volumes:
 | Directory | Purpose |
 |-----------|---------|
 | `data/received/` | Stored DICOM files (the archive itself) |
+| `data/staging/` | Agent's durable queue: images received but not yet confirmed stored. Must be persistent. |
 | `data/quarantine/` | Files that failed validation (for manual review) |
+
+**Using a NAS for the archive:** mount the share on the host (NFS or SMB) and set
+`ARCHIVE_STORAGE_PATH` to the mount point, e.g. in a `.env` file next to
+`docker-compose.yml`:
+
+```env
+ARCHIVE_STORAGE_PATH=/mnt/nas/dicom-archive
+```
+
+The share must be writable by uid/gid 1654 (or set `ARCHIVE_UID` / `ARCHIVE_GID` to an
+account that can write it — for NFS with `root_squash`, use the share owner's ids).
+The server's health check (`/healthz`) writes a probe file to the archive; until it
+succeeds the server reports *unhealthy*, the agent is not started, and the server log
+says `Archive storage is NOT writable`.
 
 ### Step 4 — (Optional) Change the database password
 
-The default password in `docker-compose.yml` is `changeme`. For a lab or production
-environment, replace it in two places:
+The default database password is `changeme`. For a lab or production environment set
+`POSTGRES_PASSWORD` in a `.env` file next to `docker-compose.yml` (it is used by both the
+`postgres` and `server` services, so there is only one place to change it):
 
-In `docker-compose.yml`, find the `postgres` service:
-```yaml
-environment:
-  POSTGRES_PASSWORD: changeme        # ← change this
+```env
+POSTGRES_PASSWORD=a-long-random-password
+AGENT_API_KEY=another-long-random-secret
 ```
 
-And in both `agent` and `server` environment sections:
-```yaml
-DATABASE_URL: postgresql://dicom:changeme@postgres:5432/dicom_archive
-                                   # ↑ match the password above
-```
+Only the server talks to Postgres; agents have no database access.
 
 ---
 
@@ -596,10 +609,12 @@ has its own AE title, which becomes its unique identity in the system.
    ```env
    AE_TITLE=ARCHIVE_SITE_B
    ```
-3. Point `DATABASE_URL` and `ROUTER_URL` at the shared Postgres and server:
+3. Point the agent at the shared server and give it the shared API key and this
+   site's patient-ID issuer (agents never connect to Postgres directly):
    ```env
-   DATABASE_URL=postgresql://dicom:changeme@<shared-server-ip>:5432/dicom_archive
-   ROUTER_URL=http://<shared-server-ip>:8080
+   SERVER_URL=http://<shared-server-ip>:8080
+   AGENT_API_KEY=<same value as on the server>
+   DEFAULT_PATIENT_ID_ISSUER=SITE_B
    ```
 4. Start only the agent container (not its own Postgres or server):
    ```bash
@@ -662,7 +677,7 @@ Expected:
 ### Check the agent received an image
 
 ```bash
-docker compose logs agent | grep "✓ Stored"
+docker compose logs agent | grep "✓ Uploaded and confirmed"
 ```
 
 Expected:
@@ -791,7 +806,10 @@ docker compose logs server
 
 - If server shows a DB connection error, Postgres may have restarted →
   `docker compose restart server`
-- Check `DATABASE_URL` is set correctly in `docker-compose.yml`
+- Check the `ConnectionStrings__dicom-archive` value / `POSTGRES_PASSWORD` in `docker-compose.yml`
+- `docker compose ps` shows the server *unhealthy* → `docker compose logs server | grep -i writable`
+  (archive storage permissions; see Step 3)
+- Images waiting on the agent: `ls data/staging | wc -l` — they are retried automatically
 
 ---
 
@@ -879,7 +897,12 @@ dicom-archive/
 │   ├── Dockerfile
 │   └── requirements.txt
 │
-├── server/                     API server + web UI source
+├── server-dotnet/              .NET API server, web UI, routing engine (deployed by Compose)
+│   └── DicomArchive.Server/
+│       ├── Dockerfile          Built from the repo root (needs aspire/ServiceDefaults)
+│       └── wwwroot/index.html  Web management UI
+│
+├── server/                     Legacy Python server (reference only, not deployed)
 │   ├── server.py               FastAPI application
 │   ├── db.py                   Postgres read/write queries
 │   ├── router.py               Routing engine (C-STORE SCU)
@@ -890,6 +913,7 @@ dicom-archive/
 │
 ├── data/                       Runtime data (created by you, not in git)
 │   ├── received/               Stored DICOM files
+│   ├── staging/                Agent queue (received, not yet confirmed stored)
 │   └── quarantine/             Failed/rejected files for review
 │
 ├── docker-compose.yml          Orchestration
