@@ -42,6 +42,9 @@ builder.Services.AddSingleton(RoutingOptions.FromConfiguration(builder.Configura
 builder.Services.AddSingleton<RoutingQueueSignal>();
 builder.Services.AddScoped<RouterService>();
 builder.Services.AddScoped<PriorRoutingService>();
+builder.Services.AddSingleton(DicomArchive.Server.Services.Hl7.Hl7Options.FromConfiguration(builder.Configuration));
+builder.Services.AddScoped<DicomArchive.Server.Services.Hl7.Hl7OrderService>();
+builder.Services.AddHostedService<DicomArchive.Server.Services.Hl7.MllpListenerService>();
 builder.Services.AddSingleton<StorageVolumeRegistry>();
 builder.Services.AddScoped<StorageService>();
 builder.Services.AddHostedService<QueueProcessorService>();
@@ -90,5 +93,6 @@ MetricsEndpoints.Map(app);
 TestPacsEndpoints.Map(app);
 ImportEndpoints.Map(app);
 PriorEndpoints.Map(app);
+Hl7Endpoints.Map(app);
 
 app.Run();

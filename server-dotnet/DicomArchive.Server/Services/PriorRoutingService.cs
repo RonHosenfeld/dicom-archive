@@ -8,7 +8,7 @@ namespace DicomArchive.Server.Services;
 /// Turns prior-route requests into queued sends.
 ///
 ///   current study first matches a prior-enabled rule ─┐
-///   HL7 order (Phase 7) ──────────────────────────────┼─▶ prior_route_requests (pending)
+///   HL7 order (not_before = scheduled − lead) ────────┼─▶ prior_route_requests (pending)
 ///   operator (POST /api/studies/{uid}/route-priors) ──┘            │
 ///                                                                  ▼  PriorRoutingService
 ///        safety checks ─▶ select N most recent qualifying priors ─▶ enqueue
@@ -42,7 +42,8 @@ public sealed class PriorRoutingService(
                 """, ct);
             ids = await db.Database.SqlQueryRaw<int>("""
                 UPDATE prior_route_requests SET status = 'processing', processed_at = NOW()
-                WHERE id IN (SELECT id FROM prior_route_requests WHERE status = 'pending'
+                WHERE id IN (SELECT id FROM prior_route_requests
+                             WHERE status = 'pending' AND (not_before IS NULL OR not_before <= NOW())
                              ORDER BY created_at LIMIT {0} FOR UPDATE SKIP LOCKED)
                 RETURNING id AS "Value"
                 """, ClaimBatch).ToListAsync(ct);
@@ -123,13 +124,17 @@ public sealed class PriorRoutingService(
         var count = rule.PriorCount ?? 0;
         if (count <= 0) { await Finish("skipped", "rule no longer requests priors"); return; }
 
-        var modalities = await PriorModalitiesAsync(db, rule, req.TriggerStudyUid, ct);
+        var modalities = await PriorModalitiesAsync(db, rule, req.TriggerStudyUid, req.TriggerModality, ct);
         var refDate = req.ReferenceDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
         DateOnly? minDate = rule.PriorMaxAgeYears is > 0 ? refDate.AddYears(-rule.PriorMaxAgeYears.Value) : null;
         var trigger = req.TriggerStudyUid ?? "";
+        // An order's own exam may already be in the archive by the time the request runs;
+        // it is the current exam, never one of its priors.
+        var excludeAccession = req.TriggerType == "order" ? req.TriggerAccession : null;
 
         var candidates = await db.Exams.AsNoTracking()
             .Where(e => e.PatientId == req.PatientId && e.StudyUid != trigger
+                     && (excludeAccession == null || e.Accession == null || e.Accession != excludeAccession)
                      && e.StudyDate != null && e.StudyDate <= refDate
                      && (minDate == null || e.StudyDate >= minDate)
                      && e.Modalities.Any(m => modalities.Contains(m))
@@ -227,13 +232,14 @@ public sealed class PriorRoutingService(
 
     /// <summary>Rule's prior modalities; else its match modality; else the trigger study's modalities.</summary>
     private static async Task<List<string>> PriorModalitiesAsync(
-        ArchiveDbContext db, RoutingRule rule, string? triggerStudyUid, CancellationToken ct)
+        ArchiveDbContext db, RoutingRule rule, string? triggerStudyUid, string? triggerModality, CancellationToken ct)
     {
         if (rule.PriorModalities is { Count: > 0 } explicitMods)
             return explicitMods.Select(m => m.Trim().ToUpperInvariant()).Where(m => m != "").Distinct().ToList();
         if (!string.IsNullOrEmpty(rule.MatchModality))
             return [rule.MatchModality];
-        if (triggerStudyUid is null) return [];
+        if (triggerStudyUid is null)
+            return triggerModality is null ? [] : [triggerModality];   // order: the ordered modality
         var mods = await db.Exams.Where(e => e.StudyUid == triggerStudyUid).Select(e => e.Modalities).FirstOrDefaultAsync(ct);
         return mods?.Where(m => m is not ("SR" or "KO" or "PR" or "DOC" or "OT")).ToList() ?? [];
     }

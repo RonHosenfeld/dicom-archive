@@ -348,6 +348,70 @@ public static class SchemaInitializer
         );
         CREATE INDEX IF NOT EXISTS idx_prior_route_items_request ON prior_route_items(request_id);
 
+        -- ── HL7 order interface ──
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS on_order BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE prior_route_requests ADD COLUMN IF NOT EXISTS not_before TIMESTAMPTZ;
+        ALTER TABLE prior_route_requests ADD COLUMN IF NOT EXISTS trigger_modality TEXT;
+
+        CREATE TABLE IF NOT EXISTS hl7_messages (
+            id                  BIGSERIAL PRIMARY KEY,
+            received_at         TIMESTAMPTZ DEFAULT NOW(),
+            transport           TEXT NOT NULL,
+            remote_address      TEXT,
+            sending_application TEXT,
+            sending_facility    TEXT,
+            message_type        TEXT,
+            control_id          TEXT,
+            status              TEXT NOT NULL DEFAULT 'received',
+            ack_code            TEXT,
+            error               TEXT,
+            raw                 TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hl7_messages_control
+            ON hl7_messages(sending_facility, control_id) WHERE status IN ('processed', 'ignored');
+        CREATE INDEX IF NOT EXISTS idx_hl7_messages_received ON hl7_messages(received_at DESC);
+
+        CREATE TABLE IF NOT EXISTS orders (
+            id                    SERIAL PRIMARY KEY,
+            order_key             TEXT NOT NULL UNIQUE,
+            sending_facility      TEXT,
+            accession             TEXT,
+            placer_number         TEXT,
+            filler_number         TEXT,
+            patient_mrn           TEXT NOT NULL,
+            patient_issuer        TEXT NOT NULL DEFAULT '',
+            patient_name          TEXT,
+            birth_date            DATE,
+            sex                   TEXT,
+            patient_id            INTEGER REFERENCES patients(id) ON DELETE SET NULL,
+            procedure_code        TEXT,
+            procedure_description TEXT,
+            modality              TEXT,
+            ordering_provider     TEXT,
+            scheduled_at          TIMESTAMPTZ,
+            study_uid             TEXT,
+            status                TEXT NOT NULL DEFAULT 'scheduled',
+            order_control         TEXT,
+            detail                TEXT,
+            last_message_id       BIGINT,
+            created_at            TIMESTAMPTZ DEFAULT NOW(),
+            updated_at            TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_orders_accession ON orders(accession) WHERE accession IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_orders_patient ON orders(patient_id);
+        CREATE INDEX IF NOT EXISTS idx_exams_accession ON exams(accession) WHERE accession IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS procedure_modality_map (
+            id                  SERIAL PRIMARY KEY,
+            procedure_code      TEXT,
+            description_pattern TEXT,
+            modality            TEXT NOT NULL,
+            created_at          TIMESTAMPTZ DEFAULT NOW(),
+            CHECK (procedure_code IS NOT NULL OR description_pattern IS NOT NULL)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_procedure_map_code
+            ON procedure_modality_map(upper(procedure_code)) WHERE procedure_code IS NOT NULL;
+
         -- Trigram extension + indexes for fast ILIKE searches
         CREATE EXTENSION IF NOT EXISTS pg_trgm;
 

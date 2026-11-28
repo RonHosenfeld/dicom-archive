@@ -682,6 +682,70 @@ was already at the destination, `skipped` — with the reason, `failed`).
 `POST /api/studies/{studyUid}/route-priors` with `{"rule_id": n}` sends priors for any
 study on demand.
 
+### Sending priors when an HL7 order arrives (before the exam)
+
+The server can receive imaging orders from the RIS or an interface engine and send the
+patient's priors **before the exam is acquired**, so they are already at the reading site
+when the new images arrive.
+
+**Supported messages:** `ORM^O01`, `OMG^O19`, `OMI^O23` over **MLLP** (TCP, default port
+2575) or `POST /api/hl7/messages` (raw message body). Every message is stored before it
+is acknowledged. ACK codes: `AA` processed (also for duplicates and message types that
+are not handled, e.g. ADT — so an interface engine never stalls), `AE` the message cannot
+be used (reason in MSA-3 / ERR), `AR` the archive could not process it — resend.
+
+**Setup**
+
+1. Enable the interface and restrict who may send:
+   ```env
+   HL7_ENABLED=true
+   HL7_ALLOWED_IPS=10.1.2.3            # interface engine / RIS address(es); empty = any
+   ```
+2. Map the RIS assigning authority (PID-3.4) to the **issuer the archive uses for that
+   site** (the agent's `DEFAULT_PATIENT_ID_ISSUER`). Without a match the order is stored
+   but no priors are sent — the RIS and the archive must agree on who the patient is.
+   ```env
+   HL7_ISSUER_MAP=HOSPA=SITE_A,HOSPB=SITE_B
+   HL7_DEFAULT_ISSUER=SITE_A           # when PID-3 carries no assigning authority
+   ```
+3. Tell the server where your RIS puts the accession number (first non-empty wins):
+   ```env
+   HL7_ACCESSION_FIELDS=IPC-1,OBR-18,ORC-3,OBR-3
+   ```
+4. Make sure orders resolve to a modality. In order of precedence: `IPC-5` (OMI),
+   a procedure-code mapping, `OBR-24` when it holds a DICOM modality, a description
+   mapping. Add mappings for your procedure codes:
+   ```bash
+   curl -X POST http://localhost:8080/api/procedure-map -H 'Content-Type: application/json' \
+        -d '{"procedure_code":"MAMSCR","modality":"MG"}'
+   curl -X POST http://localhost:8080/api/procedure-map -H 'Content-Type: application/json' \
+        -d '{"description_pattern":"ULTRASOUND|\\bUS\\b","modality":"US"}'
+   ```
+5. In the routing rule, set **Prior studies** and switch on **Also send priors when an
+   HL7 order arrives**. For orders, the rule's Modality, Study Description pattern
+   (matched against the procedure description) and Referring pattern (ordering provider)
+   are evaluated; rules that depend on a sending/receiving AE or body part are not
+   applied to orders, because an order has none.
+
+**Timing:** priors are sent at the scheduled time (TQ1-7, OBR-27, ORC-7, OBR-36 or OBR-7)
+minus `HL7_PRIOR_LEAD_HOURS` (default 12) — immediately if that time has passed — so an
+order booked weeks ahead does not fill a reading site's cache early. Times without a UTC
+offset are read in `HL7_TIMEZONE` (IANA name; default: server time zone).
+
+**Order lifecycle:** `NW`/`XO` schedule or reschedule (pending priors move with the new
+time); `CA`/`OC`/`DC` cancel and `HD` holds — pending prior requests are cancelled
+(priors already sent are not recalled). When the exam arrives with the order's accession
+number, the order becomes `completed`, any prior request still waiting is released at
+once, and the exam itself is never selected as one of its own priors. Priors already
+delivered for the order are not resent for the exam (`PRIOR_RESEND_AFTER_DAYS`).
+
+**Safety:** a birth-date or sex mismatch between the order and the archive's patient is
+recorded as an identity conflict and blocks priors until reviewed.
+
+**Monitoring:** `GET /api/orders` (each order with its prior requests and their status),
+`GET /api/hl7/messages?status=error` (rejected messages, with reason),
+`GET /api/hl7/messages/{id}` (raw message).
+
 ---
 
 ## 10. Multi-Site Deployments

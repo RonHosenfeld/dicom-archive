@@ -40,6 +40,7 @@ services:
     user: "${ARCHIVE_UID:-1654}:${ARCHIVE_GID:-1654}"
     ports:
       - "8080:8080"        # Web UI + API — expose to internal network only
+      - "2575:2575"        # HL7 MLLP (orders from the RIS) — only used when HL7_ENABLED=true
     volumes:
       # Archive storage: a local directory or a NAS mount on the host (NFS/SMB)
       - ${ARCHIVE_STORAGE_PATH:-./data/received}:/data/received
@@ -54,6 +55,15 @@ services:
       ROUTING_MAX_ATTEMPTS: ${ROUTING_MAX_ATTEMPTS:-30}
       REMOTE_STABILITY_SECONDS: ${REMOTE_STABILITY_SECONDS:-120}
       PRIOR_RESEND_AFTER_DAYS: ${PRIOR_RESEND_AFTER_DAYS:-30}
+      # HL7 order interface (send priors before the exam is acquired) — see INSTALL.md
+      HL7_ENABLED: ${HL7_ENABLED:-false}
+      HL7_LISTEN_PORT: 2575
+      HL7_ALLOWED_IPS: ${HL7_ALLOWED_IPS:-}
+      HL7_ISSUER_MAP: ${HL7_ISSUER_MAP:-}
+      HL7_DEFAULT_ISSUER: ${HL7_DEFAULT_ISSUER:-}
+      HL7_ACCESSION_FIELDS: ${HL7_ACCESSION_FIELDS:-IPC-1,OBR-18,ORC-3,OBR-3}
+      HL7_PRIOR_LEAD_HOURS: ${HL7_PRIOR_LEAD_HOURS:-12}
+      HL7_TIMEZONE: ${HL7_TIMEZONE:-}
       # Directories under which storage volumes may be registered for bulk import
       IMPORT_ALLOWED_ROOTS: ${IMPORT_ALLOWED_ROOTS:-/import}
     healthcheck:

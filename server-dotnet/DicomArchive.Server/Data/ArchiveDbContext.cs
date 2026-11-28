@@ -12,6 +12,9 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
     public DbSet<ImportFile> ImportFiles => Set<ImportFile>();
     public DbSet<PriorRouteRequest> PriorRouteRequests => Set<PriorRouteRequest>();
     public DbSet<PriorRouteItem> PriorRouteItems => Set<PriorRouteItem>();
+    public DbSet<Hl7MessageLog> Hl7Messages => Set<Hl7MessageLog>();
+    public DbSet<ImagingOrder> Orders => Set<ImagingOrder>();
+    public DbSet<ProcedureModalityMapping> ProcedureModalityMap => Set<ProcedureModalityMapping>();
     public DbSet<Series> Series => Set<Series>();
     public DbSet<Instance> Instances => Set<Instance>();
     public DbSet<AeDestination> AeDestinations => Set<AeDestination>();
@@ -127,6 +130,7 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(r => r.MatchDescriptionPattern).HasColumnName("match_description_pattern");
             e.Property(r => r.MatchReferringPattern).HasColumnName("match_referring_pattern");
             e.Property(r => r.OnReceive).HasColumnName("on_receive");
+            e.Property(r => r.OnOrder).HasColumnName("on_order");
             e.Property(r => r.PriorCount).HasColumnName("prior_count");
             e.Property(r => r.PriorModalities).HasColumnName("prior_modalities");
             e.Property(r => r.PriorMaxAgeYears).HasColumnName("prior_max_age_years");
@@ -278,6 +282,8 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(r => r.Detail).HasColumnName("detail");
             e.Property(r => r.CreatedAt).HasColumnName("created_at");
             e.Property(r => r.ProcessedAt).HasColumnName("processed_at");
+            e.Property(r => r.NotBefore).HasColumnName("not_before");
+            e.Property(r => r.TriggerModality).HasColumnName("trigger_modality");
             e.HasOne(r => r.Patient).WithMany().HasForeignKey(r => r.PatientId);
             e.HasOne(r => r.Rule).WithMany().HasForeignKey(r => r.RuleId);
             e.HasOne(r => r.Destination).WithMany().HasForeignKey(r => r.DestinationId);
@@ -296,6 +302,61 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(i => i.InstancesQueued).HasColumnName("instances_queued");
             e.Property(i => i.InstancesAlreadySent).HasColumnName("instances_already_sent");
             e.Property(i => i.Action).HasColumnName("action");
+        });
+
+        // ── HL7: messages / orders / procedure map ──
+        modelBuilder.Entity<Hl7MessageLog>(e =>
+        {
+            e.ToTable("hl7_messages");
+            e.Property(m => m.Id).HasColumnName("id");
+            e.Property(m => m.ReceivedAt).HasColumnName("received_at");
+            e.Property(m => m.Transport).HasColumnName("transport");
+            e.Property(m => m.RemoteAddress).HasColumnName("remote_address");
+            e.Property(m => m.SendingApplication).HasColumnName("sending_application");
+            e.Property(m => m.SendingFacility).HasColumnName("sending_facility");
+            e.Property(m => m.MessageType).HasColumnName("message_type");
+            e.Property(m => m.ControlId).HasColumnName("control_id");
+            e.Property(m => m.Status).HasColumnName("status");
+            e.Property(m => m.AckCode).HasColumnName("ack_code");
+            e.Property(m => m.Error).HasColumnName("error");
+            e.Property(m => m.Raw).HasColumnName("raw");
+        });
+        modelBuilder.Entity<ImagingOrder>(e =>
+        {
+            e.ToTable("orders");
+            e.Property(o => o.Id).HasColumnName("id");
+            e.Property(o => o.OrderKey).HasColumnName("order_key");
+            e.Property(o => o.SendingFacility).HasColumnName("sending_facility");
+            e.Property(o => o.Accession).HasColumnName("accession");
+            e.Property(o => o.PlacerNumber).HasColumnName("placer_number");
+            e.Property(o => o.FillerNumber).HasColumnName("filler_number");
+            e.Property(o => o.PatientMrn).HasColumnName("patient_mrn");
+            e.Property(o => o.PatientIssuer).HasColumnName("patient_issuer");
+            e.Property(o => o.PatientName).HasColumnName("patient_name");
+            e.Property(o => o.BirthDate).HasColumnName("birth_date");
+            e.Property(o => o.Sex).HasColumnName("sex");
+            e.Property(o => o.PatientId).HasColumnName("patient_id");
+            e.Property(o => o.ProcedureCode).HasColumnName("procedure_code");
+            e.Property(o => o.ProcedureDescription).HasColumnName("procedure_description");
+            e.Property(o => o.Modality).HasColumnName("modality");
+            e.Property(o => o.OrderingProvider).HasColumnName("ordering_provider");
+            e.Property(o => o.ScheduledAt).HasColumnName("scheduled_at");
+            e.Property(o => o.StudyUid).HasColumnName("study_uid");
+            e.Property(o => o.Status).HasColumnName("status");
+            e.Property(o => o.OrderControl).HasColumnName("order_control");
+            e.Property(o => o.Detail).HasColumnName("detail");
+            e.Property(o => o.LastMessageId).HasColumnName("last_message_id");
+            e.Property(o => o.CreatedAt).HasColumnName("created_at");
+            e.Property(o => o.UpdatedAt).HasColumnName("updated_at");
+        });
+        modelBuilder.Entity<ProcedureModalityMapping>(e =>
+        {
+            e.ToTable("procedure_modality_map");
+            e.Property(m => m.Id).HasColumnName("id");
+            e.Property(m => m.ProcedureCode).HasColumnName("procedure_code");
+            e.Property(m => m.DescriptionPattern).HasColumnName("description_pattern");
+            e.Property(m => m.Modality).HasColumnName("modality");
+            e.Property(m => m.CreatedAt).HasColumnName("created_at");
         });
 
         // ── agents ──

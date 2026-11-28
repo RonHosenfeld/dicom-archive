@@ -32,7 +32,7 @@ public static class RuleEndpoints
             r.MatchModality, r.MatchAeTitle, r.MatchReceivingAe, r.MatchBodyPart,
             r.MatchDescriptionPattern, r.MatchReferringPattern,
             r.OnReceive, r.Description, r.CreatedAt, r.UpdatedAt,
-            r.PriorCount, r.PriorModalities, r.PriorMaxAgeYears, r.PriorDescriptionPattern,
+            r.PriorCount, r.PriorModalities, r.PriorMaxAgeYears, r.PriorDescriptionPattern, r.OnOrder,
             Destinations = r.RuleDestinations.Select(rd => new {
                 rd.Destination.Id, rd.Destination.Name, rd.Destination.AeTitle,
                 rd.Destination.Host, rd.Destination.Port, rd.Destination.Enabled
@@ -53,7 +53,7 @@ public static class RuleEndpoints
             rule.MatchModality, rule.MatchAeTitle, rule.MatchReceivingAe, rule.MatchBodyPart,
             rule.MatchDescriptionPattern, rule.MatchReferringPattern,
             rule.OnReceive, rule.Description,
-            rule.PriorCount, rule.PriorModalities, rule.PriorMaxAgeYears, rule.PriorDescriptionPattern,
+            rule.PriorCount, rule.PriorModalities, rule.PriorMaxAgeYears, rule.PriorDescriptionPattern, rule.OnOrder,
             DestinationIds = rule.RuleDestinations.Select(rd => rd.DestinationId).ToList()
         });
     }
@@ -81,6 +81,7 @@ public static class RuleEndpoints
             PriorModalities         = NormaliseList(body.PriorModalities),
             PriorMaxAgeYears        = body.PriorMaxAgeYears is > 0 ? body.PriorMaxAgeYears : null,
             PriorDescriptionPattern = string.IsNullOrWhiteSpace(body.PriorDescriptionPattern) ? null : body.PriorDescriptionPattern.Trim(),
+            OnOrder                 = body.OnOrder,
             CreatedAt               = DateTime.UtcNow,
             UpdatedAt               = DateTime.UtcNow,
         };
@@ -96,7 +97,7 @@ public static class RuleEndpoints
             rule.MatchModality, rule.MatchAeTitle, rule.MatchReceivingAe, rule.MatchBodyPart,
             rule.MatchDescriptionPattern, rule.MatchReferringPattern,
             rule.OnReceive, rule.Description,
-            rule.PriorCount, rule.PriorModalities, rule.PriorMaxAgeYears, rule.PriorDescriptionPattern,
+            rule.PriorCount, rule.PriorModalities, rule.PriorMaxAgeYears, rule.PriorDescriptionPattern, rule.OnOrder,
             DestinationIds = body.DestinationIds
         });
     }
@@ -126,6 +127,7 @@ public static class RuleEndpoints
         rule.PriorModalities         = NormaliseList(body.PriorModalities);
         rule.PriorMaxAgeYears        = body.PriorMaxAgeYears is > 0 ? body.PriorMaxAgeYears : null;
         rule.PriorDescriptionPattern = string.IsNullOrWhiteSpace(body.PriorDescriptionPattern) ? null : body.PriorDescriptionPattern.Trim();
+        rule.OnOrder                 = body.OnOrder;
         rule.UpdatedAt               = DateTime.UtcNow;
 
         // Replace destinations
@@ -139,7 +141,7 @@ public static class RuleEndpoints
             rule.MatchModality, rule.MatchAeTitle, rule.MatchReceivingAe, rule.MatchBodyPart,
             rule.MatchDescriptionPattern, rule.MatchReferringPattern,
             rule.OnReceive, rule.Description,
-            rule.PriorCount, rule.PriorModalities, rule.PriorMaxAgeYears, rule.PriorDescriptionPattern,
+            rule.PriorCount, rule.PriorModalities, rule.PriorMaxAgeYears, rule.PriorDescriptionPattern, rule.OnOrder,
             DestinationIds = body.DestinationIds
         });
     }

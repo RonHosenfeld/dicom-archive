@@ -106,6 +106,21 @@ Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /
   (now wrapped in the strategy), and parallel confirms of one study could queue a
   companion object twice (now serialised per study).
 
-### Phase 7 — HL7 order-triggered priors
-- MLLP listener (ORM^O01 / OMI^O23), `orders` table, procedure-code → modality map,
-  reuses `PriorSelector`; cancel handling; link order ↔ study by accession.
+### Phase 7 — HL7 order-triggered priors ✅
+- Own dependency-free HL7 v2 parser (`Services/Hl7/Hl7Message.cs`): delimiters from MSH,
+  repetitions, components, sub-components, escapes, any segment terminator, DTM with or
+  without offsets, ACK builder. Covered by the new `tests/DicomArchive.Server.Tests`
+  (48 unit tests, incl. order extraction and order-status / modality rules).
+- `OrderMessageReader`: ORM^O01 / OMG^O19 / OMI^O23; MR identifier and assigning-authority
+  → issuer mapping; configurable accession field precedence; scheduled-time fallbacks.
+- `MllpListenerService` (opt-in, sender allow-list, never stops the host on bind errors,
+  IPv4 fallback) and `POST /api/hl7/messages`; every message stored before it is ACKed;
+  duplicates by sending facility + control ID.
+- `Hl7OrderService`: orders table and lifecycle (NW/XO/CA/HD/SC…), procedure → modality
+  map, identity check (DOB/sex conflicts block priors), prior requests with `not_before`
+  = scheduled − lead; cancel/reschedule move or cancel pending requests; arrival of the
+  exam completes the order, releases waiting requests and excludes the exam itself.
+- Verified over MLLP: order → 5 priors at a direct PACS and a remote agent before any image;
+  exam arrival sends only the exam; future order pending → cancelled; reschedule releases;
+  early exam releases; DOB mismatch, unknown patient, unmapped authority, unmatched
+  procedure, duplicate, malformed, non-HL7 and ADT messages each handled with the right ACK.

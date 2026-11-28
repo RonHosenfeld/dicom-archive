@@ -528,6 +528,19 @@
           <div class="form-hint">Excludes unrelated priors, e.g. abdominal ultrasound</div>
         </div>
       </div>
+      <div class="flex items-center gap-2" style="justify-content:space-between;margin-top:12px">
+        <div>
+          <div style="font-size:12px;font-weight:600">Also send priors when an HL7 order arrives</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:2px">
+            Priors are sent before the exam is acquired (scheduled time minus the lead time).
+            Uses Modality, Study Description pattern (procedure) and Referring pattern (ordering provider).
+          </div>
+        </div>
+        <label class="toggle" style="flex-shrink:0">
+          <input type="checkbox" id="rulePriorOnOrder">
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
     </div>
 
     <!-- Auto-route toggle — prominent, with explanation -->
@@ -1366,7 +1379,7 @@ async function loadRules() {
     if (r.match_body_part)            chips.push(`Body: ${r.match_body_part}`);
     if (r.match_description_pattern)  chips.push(`Desc: /${r.match_description_pattern}/`);
     if (r.match_referring_pattern)    chips.push(`Ref: /${r.match_referring_pattern}/`);
-    if (r.prior_count)                chips.push(`Priors: ${r.prior_count} ${(r.prior_modalities || [r.match_modality || 'same']).join('/')}${r.prior_max_age_years ? ' ≤' + r.prior_max_age_years + 'y' : ''}`);
+    if (r.prior_count)                chips.push(`Priors: ${r.prior_count} ${(r.prior_modalities || [r.match_modality || 'same']).join('/')}${r.prior_max_age_years ? ' ≤' + r.prior_max_age_years + 'y' : ''}${r.on_order ? ' · on order' : ''}`);
 
     // destinations is a JSON array from the DB aggregation
     const dests = typeof r.destinations === 'string' ? JSON.parse(r.destinations) : (r.destinations || []);
@@ -1489,6 +1502,7 @@ function openRuleModal(id = null) {
     document.getElementById('rulePriorModalities').value  = (r.prior_modalities || []).join(',');
     document.getElementById('rulePriorMaxAge').value      = r.prior_max_age_years || '';
     document.getElementById('rulePriorDescPattern').value = r.prior_description_pattern || '';
+    document.getElementById('rulePriorOnOrder').checked   = !!r.on_order;
     document.getElementById('ruleDesc').value             = r.description || '';
     populateAgentDropdown(r.match_receiving_ae || '');
   } else {
@@ -1499,6 +1513,7 @@ function openRuleModal(id = null) {
     document.getElementById('rulePriority').value    = '100';
     document.getElementById('ruleOnReceive').checked = false;
     document.getElementById('ruleEnabled').checked   = true;
+    document.getElementById('rulePriorOnOrder').checked = false;
   }
   openModal('ruleModal');
 }
@@ -1523,6 +1538,7 @@ async function saveRule() {
     prior_modalities:          document.getElementById('rulePriorModalities').value.split(',').map(m => m.trim().toUpperCase()).filter(Boolean),
     prior_max_age_years:       parseInt(document.getElementById('rulePriorMaxAge').value) || null,
     prior_description_pattern: document.getElementById('rulePriorDescPattern').value.trim() || null,
+    on_order:                  document.getElementById('rulePriorOnOrder').checked,
   };
   if (!body.name) return toast('Rule name is required', 'error');
   try {
