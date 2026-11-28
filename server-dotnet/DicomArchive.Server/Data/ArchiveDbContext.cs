@@ -146,6 +146,8 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(rl => rl.LastError).HasColumnName("last_error");
             e.Property(rl => rl.QueuedAt).HasColumnName("queued_at");
             e.Property(rl => rl.SentAt).HasColumnName("sent_at");
+            e.Property(rl => rl.NextAttemptAt).HasColumnName("next_attempt_at");
+            e.Property(rl => rl.ClaimedAt).HasColumnName("claimed_at");
             e.HasOne(rl => rl.Instance).WithMany().HasForeignKey(rl => rl.InstanceId);
             e.HasOne(rl => rl.Rule).WithMany().HasForeignKey(rl => rl.RuleId);
             e.HasOne(rl => rl.Destination).WithMany().HasForeignKey(rl => rl.DestinationId);
@@ -168,6 +170,8 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(r => r.PublishedAt).HasColumnName("published_at");
             e.Property(r => r.ClaimedAt).HasColumnName("claimed_at");
             e.Property(r => r.CompletedAt).HasColumnName("completed_at");
+            e.Property(r => r.LastInstanceAt).HasColumnName("last_instance_at");
+            e.Property(r => r.ResendAfterAck).HasColumnName("resend_after_ack");
             e.HasOne(r => r.Rule).WithMany().HasForeignKey(r => r.RuleId);
             e.HasOne(r => r.Destination).WithMany().HasForeignKey(r => r.DestinationId);
         });

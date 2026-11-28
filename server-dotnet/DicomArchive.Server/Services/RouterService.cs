@@ -1,3 +1,5 @@
+using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using DicomArchive.Server.Data;
@@ -11,18 +13,32 @@ namespace DicomArchive.Server.Services;
 /// <summary>
 /// Evaluates routing rules against ingested instances and sends matching
 /// images to destination AEs via DICOM C-STORE SCU.
+///
+/// Direct routes (routing_log, one row per instance × destination)
+///   queued ──claim (SKIP LOCKED, lease)──▶ sending ──▶ success
+///                                             │
+///                                             ├─▶ failed (next_attempt_at = now + backoff) ──▶ re-claimed later
+///                                             └─▶ dead   (attempt budget exhausted; manual resend)
+///   A 'sending' row whose lease expires (server crash) is returned to 'queued'.
+///
+/// Remote routes (remote_routing_log, one row per study × destination)
+///   waiting (bumped on every new instance) ──stable for N s──▶ published ──agent claims──▶ claimed ──ack──▶ delivered
+///   Late instances re-open the study: published → waiting, or flag a resend after the in-flight delivery is acked.
+///
 /// OpenTelemetry activities are created for every routing operation so the
 /// full pipeline is visible in the Aspire dashboard.
 /// </summary>
 public class RouterService(
     IDbContextFactory<ArchiveDbContext> dbFactory,
     StorageService storage,
+    RoutingOptions options,
     ILogger<RouterService> logger)
 {
     private static readonly ActivitySource ActivitySource = new("DicomArchive.Router");
     private static readonly SemaphoreSlim ProcessLock = new(1, 1);
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
 
-    private const int BatchSize = 100;
+    public const int BatchSize = 100;
     private const int MaxParallelDestinations = 4;
 
     // ── Rule evaluation ───────────────────────────────────────────────────────
@@ -52,17 +68,10 @@ public class RouterService(
                 .ThenInclude(rd => rd.Destination)
             .ToListAsync();
 
-        // Phase 3: Apply regex patterns in C# (cannot be evaluated in SQL)
+        // Phase 2: Apply regex patterns in C# (cannot be evaluated in SQL)
         var matchedRules = candidateRules.Where(r =>
-        {
-            if (!string.IsNullOrEmpty(r.MatchDescriptionPattern) &&
-                !Regex.IsMatch(studyDescription, r.MatchDescriptionPattern, RegexOptions.IgnoreCase))
-                return false;
-            if (!string.IsNullOrEmpty(r.MatchReferringPattern) &&
-                !Regex.IsMatch(referringPhysician, r.MatchReferringPattern, RegexOptions.IgnoreCase))
-                return false;
-            return true;
-        }).ToList();
+            PatternMatches(r, r.MatchDescriptionPattern, studyDescription) &&
+            PatternMatches(r, r.MatchReferringPattern,   referringPhysician)).ToList();
 
         var matchingDestinations = matchedRules
             .SelectMany(r => r.RuleDestinations
@@ -91,44 +100,31 @@ public class RouterService(
         {
             if (match.Destination.RoutingMode == "remote")
             {
-                // Remote routing: deduplicate at study level
                 if (string.IsNullOrEmpty(studyUid)) continue;
 
-                var alreadyPublished = await db.RemoteRoutingLog
-                    .AnyAsync(r => r.StudyUid == studyUid
-                                && r.DestinationId == match.DestinationId
-                                && r.Status != "failed");
-                if (alreadyPublished)
-                {
-                    logger.LogInformation("Remote route already published: study={StudyUid} dest={DestId} — skipping duplicate",
-                        studyUid, match.DestinationId);
-                    continue;
-                }
-
-                // Count instances in this study
-                var instanceCount = await db.Instances
-                    .CountAsync(i => i.Series.Exam.StudyUid == studyUid);
-
-                var entry = new RemoteRoutingLogEntry
-                {
-                    StudyUid       = studyUid,
-                    RuleId         = match.RuleId,
-                    DestinationId  = match.DestinationId,
-                    RemoteAgentAe  = match.Destination.RemoteAgentAe,
-                    Status         = "published",
-                    InstanceCount  = instanceCount,
-                    PublishedAt    = DateTime.UtcNow,
-                };
-                db.RemoteRoutingLog.Add(entry);
-                await db.SaveChangesAsync();
+                // Study-level route that waits for the study to stop growing before it is
+                // published (see PromoteStableRemoteRoutesAsync). Every instance bumps
+                // last_instance_at; the partial unique index guarantees one active row
+                // per study × destination even with parallel confirms.
+                await ExecuteAsync(db, """
+                    INSERT INTO remote_routing_log
+                        (study_uid, rule_id, destination_id, remote_agent_ae, status, last_instance_at)
+                    VALUES (@p0, @p1, @p2, @p3, 'waiting', NOW())
+                    ON CONFLICT (study_uid, destination_id) WHERE status IN ('waiting', 'published', 'claimed')
+                    DO UPDATE SET
+                        last_instance_at = NOW(),
+                        status           = CASE WHEN remote_routing_log.status = 'published'
+                                                THEN 'waiting' ELSE remote_routing_log.status END,
+                        resend_after_ack = remote_routing_log.resend_after_ack
+                                           OR remote_routing_log.status = 'claimed'
+                    """, studyUid, match.RuleId, match.DestinationId, match.Destination.RemoteAgentAe);
 
                 logger.LogInformation(
-                    "Remote route: study={StudyUid} → agent={Agent} dest={DestId} (rule: {Rule})",
+                    "Remote route pending stability: study={StudyUid} → agent={Agent} dest={DestId} (rule: {Rule})",
                     studyUid, match.Destination.RemoteAgentAe, match.DestinationId, match.RuleName);
             }
             else
             {
-                // Direct routing: queue for C-STORE SCU (existing behavior)
                 db.RoutingLog.Add(new RoutingLogEntry
                 {
                     InstanceId    = instanceId,
@@ -149,19 +145,69 @@ public class RouterService(
         return queued;
     }
 
+    private bool PatternMatches(RoutingRule rule, string? pattern, string value)
+    {
+        if (string.IsNullOrEmpty(pattern)) return true;
+        try
+        {
+            return Regex.IsMatch(value, pattern, RegexOptions.IgnoreCase, RegexTimeout);
+        }
+        catch (Exception ex) when (ex is RegexMatchTimeoutException or ArgumentException)
+        {
+            // A bad or pathological pattern must not break ingest for every instance.
+            logger.LogError("Rule {Rule} pattern '{Pattern}' could not be evaluated: {Error} — treating as no match",
+                rule.Name, pattern, ex.Message);
+            return false;
+        }
+    }
+
+    // ── Queue maintenance ─────────────────────────────────────────────────────
+
+    /// <summary>Returns orphaned 'sending' rows (lease expired, e.g. after a crash) to the queue.</summary>
+    public async Task<int> ResetExpiredSendLeasesAsync(CancellationToken ct = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var n = await ExecuteAsync(db, """
+            UPDATE routing_log SET status = 'queued', claimed_at = NULL
+            WHERE status = 'sending'
+              AND (claimed_at IS NULL OR claimed_at < NOW() - make_interval(secs => @p0))
+            """, options.SendLease.TotalSeconds);
+        if (n > 0) logger.LogWarning("Re-queued {Count} route(s) whose send lease expired", n);
+        return n;
+    }
+
+    /// <summary>Publishes remote routes for studies that have stopped receiving instances.</summary>
+    public async Task<int> PromoteStableRemoteRoutesAsync(CancellationToken ct = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var n = await ExecuteAsync(db, """
+            UPDATE remote_routing_log r
+            SET status = 'published', published_at = NOW(),
+                instance_count = (
+                    SELECT COUNT(*) FROM instances i
+                    JOIN series s ON s.id = i.series_id
+                    JOIN exams  e ON e.id = s.exam_id
+                    WHERE e.study_uid = r.study_uid AND i.status = 'stored')
+            WHERE r.status = 'waiting'
+              AND r.last_instance_at < NOW() - make_interval(secs => @p0)
+            """, options.RemoteStability.TotalSeconds);
+        if (n > 0) logger.LogInformation("Published {Count} stable remote route(s)", n);
+        return n;
+    }
+
     // ── Queue processing ──────────────────────────────────────────────────────
 
     /// <summary>
-    /// Processes pending routing queue entries. Returns the number of entries processed.
-    /// Uses a semaphore to ensure only one instance runs at a time — additional callers
-    /// skip since the running instance will pick up their work.
+    /// Claims and sends a batch of due routing entries. Returns the number claimed.
+    /// The in-process semaphore avoids redundant work inside one server; the
+    /// SKIP LOCKED claim makes it safe to run several server instances.
     /// </summary>
-    public async Task<int> ProcessQueueAsync()
+    public async Task<int> ProcessQueueAsync(CancellationToken ct = default)
     {
-        if (!await ProcessLock.WaitAsync(0)) return 0; // skip if already running
+        if (!await ProcessLock.WaitAsync(0, ct)) return 0; // skip if already running
         try
         {
-            return await ProcessQueueCoreAsync();
+            return await ProcessQueueCoreAsync(ct);
         }
         finally
         {
@@ -169,50 +215,71 @@ public class RouterService(
         }
     }
 
-    private async Task<int> ProcessQueueCoreAsync()
+    private async Task<int> ProcessQueueCoreAsync(CancellationToken ct)
     {
-        await using var db = await dbFactory.CreateDbContextAsync();
+        List<int> claimed;
+        await using (var db = await dbFactory.CreateDbContextAsync(ct))
+        {
+            claimed = await QueryIdsAsync(db, """
+                UPDATE routing_log SET status = 'sending', claimed_at = NOW()
+                WHERE id IN (
+                    SELECT rl.id FROM routing_log rl
+                    JOIN ae_destinations d ON d.id = rl.destination_id AND d.enabled
+                    WHERE rl.status IN ('queued', 'failed')
+                      AND (rl.next_attempt_at IS NULL OR rl.next_attempt_at <= NOW())
+                    ORDER BY rl.queued_at
+                    LIMIT @p0
+                    FOR UPDATE OF rl SKIP LOCKED)
+                RETURNING id
+                """, BatchSize);
+        }
 
-        var pending = await db.RoutingLog
-            .Include(rl => rl.Instance)
-            .Include(rl => rl.Destination)
-            .Where(rl => (rl.Status == "queued" || rl.Status == "failed")
-                      && rl.Attempts < 3
-                      && rl.Destination != null
-                      && rl.Destination.Enabled)
-            .OrderBy(rl => rl.QueuedAt)
-            .Take(BatchSize)
-            .ToListAsync();
+        if (claimed.Count == 0) return 0;
+        logger.LogInformation("Claimed {Count} route(s) for sending", claimed.Count);
 
-        if (pending.Count == 0) return 0;
+        Dictionary<int, List<int>> byDestination;
+        await using (var db = await dbFactory.CreateDbContextAsync(ct))
+        {
+            byDestination = (await db.RoutingLog.AsNoTracking()
+                    .Where(rl => claimed.Contains(rl.Id))
+                    .Select(rl => new { rl.Id, rl.DestinationId })
+                    .ToListAsync(ct))
+                .GroupBy(x => x.DestinationId ?? 0)
+                .ToDictionary(g => g.Key, g => g.Select(x => x.Id).ToList());
+        }
 
-        logger.LogInformation("Processing {Count} pending route(s)", pending.Count);
-
-        // Detach all entities so each batch can use its own DbContext
-        foreach (var entry in pending)
-            db.Entry(entry).State = EntityState.Detached;
-
-        // Group by destination so we can reuse DICOM associations
-        var groups = pending
-            .Where(e => e.Instance != null && e.Destination != null)
-            .GroupBy(e => e.DestinationId);
-
-        await Parallel.ForEachAsync(groups,
-            new ParallelOptions { MaxDegreeOfParallelism = MaxParallelDestinations },
-            async (group, ct) =>
+        await Parallel.ForEachAsync(byDestination,
+            new ParallelOptions { MaxDegreeOfParallelism = MaxParallelDestinations, CancellationToken = ct },
+            async (group, token) =>
             {
-                await SendBatchAsync(group.ToList());
+                try
+                {
+                    await SendToDestinationAsync(group.Value, token);
+                }
+                catch (Exception ex)
+                {
+                    // Rows stay 'sending' and are re-queued when their lease expires.
+                    logger.LogError(ex, "Unexpected error sending batch to destination {DestId}", group.Key);
+                }
             });
 
-        return pending.Count;
+        return claimed.Count;
     }
 
     /// <summary>
-    /// Sends all entries in a batch to a single destination using one DICOM association.
-    /// Each entry gets its own DB status update so partial failures are tracked.
+    /// Sends claimed entries for one destination in bounded chunks (files and bytes),
+    /// one association per chunk, renewing the lease on the remainder as it goes.
     /// </summary>
-    private async Task SendBatchAsync(List<RoutingLogEntry> entries)
+    private async Task SendToDestinationAsync(List<int> entryIds, CancellationToken ct)
     {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+
+        var entries = await db.RoutingLog
+            .Include(rl => rl.Instance)
+            .Include(rl => rl.Destination)
+            .Where(rl => entryIds.Contains(rl.Id))
+            .OrderBy(rl => rl.QueuedAt)
+            .ToListAsync(ct);
         if (entries.Count == 0) return;
 
         var dest = entries[0].Destination!;
@@ -222,66 +289,109 @@ public class RouterService(
         activity?.SetTag("dest.port", dest.Port);
         activity?.SetTag("batch.count", entries.Count);
 
+        // An instance that was deleted can never be sent; one that is mid re-ingest
+        // (status pending/uploaded) is retried later with normal backoff.
+        foreach (var bad in entries.Where(e => e.Instance is null || e.Instance.Status != "stored").ToList())
+        {
+            if (bad.Instance is null)
+            {
+                bad.Status    = "dead";
+                bad.Attempts++;
+                bad.LastError = "Instance no longer exists";
+                bad.ClaimedAt = null;
+            }
+            else
+            {
+                RecordFailure(bad, $"Instance status is '{bad.Instance.Status}' (not yet stored)");
+            }
+            entries.Remove(bad);
+        }
+        await db.SaveChangesAsync(ct);
+
         logger.LogInformation(
-            "Sending batch of {Count} instance(s) → {DestName} [{AeTitle}@{Host}:{Port}]",
+            "Sending {Count} instance(s) → {DestName} [{AeTitle}@{Host}:{Port}]",
             entries.Count, dest.Name, dest.AeTitle, dest.Host, dest.Port);
 
-        // Each entry needs its own DbContext for independent status updates
-        await using var db = await dbFactory.CreateDbContextAsync();
+        var chunks = Chunk(entries).ToList();
+        for (int c = 0; c < chunks.Count; c++)
+        {
+            // Keep the lease fresh for everything not yet sent.
+            var remaining = chunks.Skip(c).SelectMany(x => x).Select(e => e.Id).ToList();
+            await db.RoutingLog.Where(rl => remaining.Contains(rl.Id) && rl.Status == "sending")
+                .ExecuteUpdateAsync(s => s.SetProperty(rl => rl.ClaimedAt, DateTime.UtcNow), ct);
 
-        // Prepare all files and DICOM objects
+            await SendChunkAsync(db, dest, chunks[c], ct);
+        }
+    }
+
+    private IEnumerable<List<RoutingLogEntry>> Chunk(List<RoutingLogEntry> entries)
+    {
+        var chunk = new List<RoutingLogEntry>();
+        long bytes = 0;
+        foreach (var e in entries)
+        {
+            var size = e.Instance?.SizeBytes ?? 0;
+            if (chunk.Count > 0 &&
+                (chunk.Count >= options.MaxFilesPerAssociation || bytes + size > options.MaxBytesPerAssociation))
+            {
+                yield return chunk;
+                chunk = [];
+                bytes = 0;
+            }
+            chunk.Add(e);
+            bytes += size;
+        }
+        if (chunk.Count > 0) yield return chunk;
+    }
+
+    private async Task SendChunkAsync(ArchiveDbContext db, AeDestination dest,
+        List<RoutingLogEntry> chunk, CancellationToken ct)
+    {
         var prepared = new List<(RoutingLogEntry Entry, DicomFile File, string TempPath)>();
         try
         {
-            foreach (var entry in entries)
+            foreach (var entry in chunk)
             {
                 try
                 {
-                    entry.Status = "sending";
-                    db.RoutingLog.Attach(entry);
-                    db.Entry(entry).Property(e => e.Status).IsModified = true;
-                    await db.SaveChangesAsync();
-
                     var localPath = await storage.FetchToTempAsync(entry.Instance!.BlobKey);
                     var dicomFile = await DicomFile.OpenAsync(localPath);
                     prepared.Add((entry, dicomFile, localPath));
                 }
                 catch (Exception ex)
                 {
-                    entry.Attempts++;
-                    entry.Status = "failed";
-                    entry.LastError = ex.Message;
-                    await db.SaveChangesAsync();
+                    RecordFailure(entry, $"Prepare failed: {ex.Message}");
                     logger.LogError(ex, "  ✗ Failed to prepare {InstanceUid}", entry.Instance!.InstanceUid);
                 }
             }
+            await db.SaveChangesAsync(ct);
 
             if (prepared.Count == 0) return;
 
-            // Send all prepared files on a single DICOM association
             var results = await CStoreBatchAsync(
                 prepared.Select(p => p.File).ToList(),
                 dest.AeTitle, dest.Host, dest.Port);
 
-            // Update status for each entry
             for (int i = 0; i < prepared.Count; i++)
             {
-                var (entry, _, _) = prepared[i];
+                var entry = prepared[i].Entry;
                 var (ok, error) = results[i];
-
-                entry.Attempts++;
-                entry.Status = ok ? "success" : "failed";
-                entry.LastError = error;
-                entry.SentAt = ok ? DateTime.UtcNow : null;
-                await db.SaveChangesAsync();
-
                 if (ok)
-                    logger.LogInformation("  ✓ Sent {InstanceUid} → {DestName}",
-                        entry.Instance!.InstanceUid, dest.Name);
+                {
+                    entry.Attempts++;
+                    entry.Status        = "success";
+                    entry.LastError     = null;
+                    entry.SentAt        = DateTime.UtcNow;
+                    entry.ClaimedAt     = null;
+                    entry.NextAttemptAt = null;
+                    logger.LogInformation("  ✓ Sent {InstanceUid} → {DestName}", entry.Instance!.InstanceUid, dest.Name);
+                }
                 else
-                    logger.LogError("  ✗ Failed {InstanceUid} → {DestName}: {Error}",
-                        entry.Instance!.InstanceUid, dest.Name, error);
+                {
+                    RecordFailure(entry, error);
+                }
             }
+            await db.SaveChangesAsync(CancellationToken.None); // never lose a recorded outcome
         }
         finally
         {
@@ -292,10 +402,32 @@ public class RouterService(
         }
     }
 
-    // ── Manual routing ────────────────────────────────────────────────────────
+    private void RecordFailure(RoutingLogEntry entry, string? error)
+    {
+        entry.Attempts++;
+        entry.LastError = error;
+        entry.ClaimedAt = null;
+        entry.SentAt    = null;
+        if (entry.Attempts >= options.MaxAttempts)
+        {
+            entry.Status        = "dead";
+            entry.NextAttemptAt = null;
+            logger.LogError("  ✗ Route {Id} ({InstanceUid}) is dead after {Attempts} attempts: {Error}",
+                entry.Id, entry.Instance?.InstanceUid, entry.Attempts, error);
+        }
+        else
+        {
+            var delay = options.BackoffFor(entry.Attempts);
+            entry.Status        = "failed";
+            entry.NextAttemptAt = DateTime.UtcNow + delay;
+            logger.LogWarning("  ✗ Route {Id} ({InstanceUid}) failed (attempt {Attempts}/{Max}), retry in {Delay}: {Error}",
+                entry.Id, entry.Instance?.InstanceUid, entry.Attempts, options.MaxAttempts, delay, error);
+        }
+    }
 
-    public async Task<(bool Ok, string? Error)> RouteInstanceAsync(
-        string instanceUid, int destinationId)
+    // ── Manual routing (enqueue only; the queue processor does the sending) ───
+
+    public async Task<(bool Ok, string? Error)> RouteInstanceAsync(string instanceUid, int destinationId)
     {
         await using var db = await dbFactory.CreateDbContextAsync();
 
@@ -307,160 +439,81 @@ public class RouterService(
         var dest = await db.AeDestinations.FindAsync(destinationId);
         if (dest is null) return (false, "Destination not found");
 
-        // Remote destinations: create a remote routing entry for the agent to pick up
         if (dest.RoutingMode == "remote")
         {
             var studyUid = instance.Series?.Exam?.StudyUid ?? "";
             if (string.IsNullOrEmpty(studyUid))
                 return (false, "Instance has no study UID");
-
-            var instanceCount = await db.Instances
-                .CountAsync(i => i.Series.Exam.StudyUid == studyUid);
-
-            db.RemoteRoutingLog.Add(new RemoteRoutingLogEntry
-            {
-                StudyUid       = studyUid,
-                DestinationId  = destinationId,
-                RemoteAgentAe  = dest.RemoteAgentAe,
-                Status         = "published",
-                InstanceCount  = instanceCount,
-                PublishedAt    = DateTime.UtcNow,
-            });
-            await db.SaveChangesAsync();
-
-            logger.LogInformation("Manual remote route: study={StudyUid} → agent={Agent} dest={DestId}",
-                studyUid, dest.RemoteAgentAe, destinationId);
-            return (true, null);
+            return await PublishRemoteNowAsync(db, studyUid, dest) > 0
+                ? (true, null)
+                : (false, "Study has no stored instances");
         }
 
-        // Direct destinations: queue for C-STORE SCU
-        var entry = new RoutingLogEntry
+        db.RoutingLog.Add(new RoutingLogEntry
         {
             InstanceId    = instance.Id,
             DestinationId = destinationId,
             Status        = "queued",
             QueuedAt      = DateTime.UtcNow,
-        };
-        db.RoutingLog.Add(entry);
+        });
         await db.SaveChangesAsync();
-
-        // Load the full entry with navigation properties
-        await db.Entry(entry).Reference(e => e.Instance!).LoadAsync();
-        await db.Entry(entry).Reference(e => e.Destination!).LoadAsync();
-
-        return await SendInstanceAsync(db, entry);
+        return (true, null);
     }
 
-    public async Task RouteStudyAsync(string studyUid, int destinationId)
+    public async Task<(bool Ok, string? Error, int Queued)> RouteStudyAsync(string studyUid, int destinationId)
     {
         await using var db = await dbFactory.CreateDbContextAsync();
 
         var dest = await db.AeDestinations.FindAsync(destinationId);
-        if (dest is null) return;
+        if (dest is null) return (false, "Destination not found", 0);
 
-        // Remote destinations: one study-level entry (not per-instance)
         if (dest.RoutingMode == "remote")
         {
-            var instanceCount = await db.Instances
-                .CountAsync(i => i.Series.Exam.StudyUid == studyUid);
-
-            db.RemoteRoutingLog.Add(new RemoteRoutingLogEntry
-            {
-                StudyUid       = studyUid,
-                DestinationId  = destinationId,
-                RemoteAgentAe  = dest.RemoteAgentAe,
-                Status         = "published",
-                InstanceCount  = instanceCount,
-                PublishedAt    = DateTime.UtcNow,
-            });
-            await db.SaveChangesAsync();
-
-            logger.LogInformation("Manual remote route: study={StudyUid} → agent={Agent} dest={DestId}",
-                studyUid, dest.RemoteAgentAe, destinationId);
-            return;
+            return await PublishRemoteNowAsync(db, studyUid, dest) > 0
+                ? (true, null, 1)
+                : (false, "Study not found or has no stored instances", 0);
         }
 
-        // Direct destinations: route each instance
-        var instanceUids = await db.Instances
-            .Where(i => i.Series.Exam.StudyUid == studyUid)
-            .Select(i => i.InstanceUid)
-            .ToListAsync();
+        // One set-based insert for the whole study — no per-instance round trips.
+        var queued = await ExecuteAsync(db, """
+            INSERT INTO routing_log (instance_id, destination_id, status, queued_at)
+            SELECT i.id, @p1, 'queued', NOW()
+            FROM instances i
+            JOIN series s ON s.id = i.series_id
+            JOIN exams  e ON e.id = s.exam_id
+            WHERE e.study_uid = @p0 AND i.status = 'stored'
+            """, studyUid, destinationId);
 
-        foreach (var uid in instanceUids)
-            await RouteInstanceAsync(uid, destinationId);
+        if (queued == 0) return (false, "Study not found or has no stored instances", 0);
+        logger.LogInformation("Manual route: study={StudyUid} → dest={DestId}, {Count} instance(s) queued",
+            studyUid, destinationId, queued);
+        return (true, null, queued);
     }
 
-    // ── Core send ─────────────────────────────────────────────────────────────
-
-    private async Task<(bool Ok, string? Error)> SendInstanceAsync(
-        ArchiveDbContext db, RoutingLogEntry entry)
+    /// <summary>Manual remote route: the operator asserts the study is complete, so publish immediately.</summary>
+    private async Task<int> PublishRemoteNowAsync(ArchiveDbContext db, string studyUid, AeDestination dest)
     {
-        var instance = entry.Instance!;
-        var dest     = entry.Destination!;
+        var n = await ExecuteAsync(db, """
+            INSERT INTO remote_routing_log
+                (study_uid, destination_id, remote_agent_ae, status, instance_count, published_at, last_instance_at)
+            SELECT @p0, @p1, @p2, 'published', COUNT(i.id), NOW(), NOW()
+            FROM instances i
+            JOIN series s ON s.id = i.series_id
+            JOIN exams  e ON e.id = s.exam_id
+            WHERE e.study_uid = @p0 AND i.status = 'stored'
+            HAVING COUNT(i.id) > 0
+            ON CONFLICT (study_uid, destination_id) WHERE status IN ('waiting', 'published', 'claimed')
+            DO UPDATE SET status = CASE WHEN remote_routing_log.status = 'claimed'
+                                        THEN 'claimed' ELSE 'published' END,
+                          published_at = NOW()
+            """, studyUid, dest.Id, dest.RemoteAgentAe);
 
-        using var activity = ActivitySource.StartActivity("SendInstance");
-        activity?.SetTag("instance.uid",    instance.InstanceUid);
-        activity?.SetTag("dest.ae_title",   dest.AeTitle);
-        activity?.SetTag("dest.host",       dest.Host);
-        activity?.SetTag("dest.port",       dest.Port);
-
-        logger.LogInformation(
-            "Sending {InstanceUid} → {DestName} [{AeTitle}@{Host}:{Port}]",
-            instance.InstanceUid, dest.Name, dest.AeTitle, dest.Host, dest.Port);
-
-        entry.Status = "sending";
-        await db.SaveChangesAsync();
-
-        try
-        {
-            var localPath = await storage.FetchToTempAsync(instance.BlobKey);
-            try
-            {
-                var dicomFile = await DicomFile.OpenAsync(localPath);
-                var (ok, error) = await CStoreAsync(dicomFile, dest.AeTitle, dest.Host, dest.Port);
-
-                entry.Attempts++;
-                entry.Status    = ok ? "success" : "failed";
-                entry.LastError = error;
-                entry.SentAt    = ok ? DateTime.UtcNow : null;
-                await db.SaveChangesAsync();
-
-                if (ok)
-                    logger.LogInformation("  ✓ Sent {InstanceUid} → {DestName}",
-                        instance.InstanceUid, dest.Name);
-                else
-                    logger.LogError("  ✗ Failed {InstanceUid} → {DestName}: {Error}",
-                        instance.InstanceUid, dest.Name, error);
-
-                activity?.SetStatus(ok ? ActivityStatusCode.Ok : ActivityStatusCode.Error, error);
-                return (ok, error);
-            }
-            finally
-            {
-                File.Delete(localPath);
-            }
-        }
-        catch (Exception ex)
-        {
-            entry.Attempts++;
-            entry.Status    = "failed";
-            entry.LastError = ex.Message;
-            await db.SaveChangesAsync();
-
-            logger.LogError(ex, "  ✗ Exception routing {InstanceUid}", instance.InstanceUid);
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-            return (false, ex.Message);
-        }
+        logger.LogInformation("Manual remote route: study={StudyUid} → agent={Agent} dest={DestId} ({Rows} row)",
+            studyUid, dest.RemoteAgentAe, dest.Id, n);
+        return n;
     }
 
     // ── C-STORE SCU ───────────────────────────────────────────────────────────
-
-    private async Task<(bool Ok, string? Error)> CStoreAsync(
-        DicomFile file, string aeTitle, string host, int port)
-    {
-        var results = await CStoreBatchAsync([file], aeTitle, host, port);
-        return results[0];
-    }
 
     /// <summary>
     /// Sends multiple DICOM files on a single association to reduce TCP overhead.
@@ -536,5 +589,40 @@ public class RouterService(
         {
             return (false, $"Association failed — {ex.Message}");
         }
+    }
+
+    // ── Raw SQL helpers (UPDATE … RETURNING / ON CONFLICT are not composable in EF) ─
+
+    private static async Task<DbCommand> CommandAsync(ArchiveDbContext db, string sql, object?[] parameters)
+    {
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync();
+        var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            var p = cmd.CreateParameter();
+            p.ParameterName = $"p{i}";
+            p.Value = parameters[i] ?? DBNull.Value;
+            cmd.Parameters.Add(p);
+        }
+        return cmd;
+    }
+
+    private static async Task<int> ExecuteAsync(ArchiveDbContext db, string sql, params object?[] parameters)
+    {
+        await using var cmd = await CommandAsync(db, sql, parameters);
+        return await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<List<int>> QueryIdsAsync(ArchiveDbContext db, string sql, params object?[] parameters)
+    {
+        await using var cmd = await CommandAsync(db, sql, parameters);
+        var ids = new List<int>();
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            ids.Add(reader.GetInt32(0));
+        return ids;
     }
 }

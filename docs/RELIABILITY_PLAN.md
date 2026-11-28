@@ -18,12 +18,12 @@ Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /
 | 3 | Server never hashed the bytes it stored (confirm compared agent hash to agent hash) | **Fixed — Phase 1** |
 | 4 | Agent re-encoded datasets and dropped the 128-byte preamble (non-Part-10 files) | **Fixed — Phase 1** |
 | 5 | Blob written directly to final path (partial files on crash) | **Fixed — Phase 1** |
-| 6 | Direct routes dead after 3 attempts ~30 s apart; `sending` rows orphaned after crash | Phase 2 |
-| 7 | Remote routes published on the *first* instance → partial studies delivered | Phase 2 |
+| 6 | Direct routes dead after 3 attempts ~30 s apart; `sending` rows orphaned after crash | **Fixed — Phase 2** |
+| 7 | Remote routes published on the *first* instance → partial studies delivered | **Fixed — Phase 2** |
 | 8 | WADO / download buffer whole files in memory (≈3× object size) | Phase 4 |
 | 9 | Patient identity = PatientID only (no issuer); `UNKNOWN` bucket merges patients | Phase 3 |
 | 10 | `exams.modality` taken from first instance only | Phase 3 |
-| 11 | Queue claim not safe across multiple server instances | Phase 2 |
+| 11 | Queue claim not safe across multiple server instances | **Fixed — Phase 2** |
 
 ## Phases
 
@@ -39,7 +39,7 @@ Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /
   staging on startup, sweeps every 30 s with exponential backoff and no retry cap,
   and reports backlog in heartbeats (`agents.staging_backlog`, `staging_oldest_seconds`).
 
-### Phase 2 — Routing reliability
+### Phase 2 — Routing reliability ✅
 - Exponential backoff with `next_attempt_at`; terminal `dead` status after a
   configurable attempt budget (default spans ~24 h) instead of 3 tries in 90 s.
 - Reset `sending` rows older than a lease timeout.

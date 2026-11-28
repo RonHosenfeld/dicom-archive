@@ -213,10 +213,20 @@ public static class SchemaInitializer
         CREATE INDEX IF NOT EXISTS idx_exams_description_trgm
             ON exams USING gin (description gin_trgm_ops);
 
-        -- Partial index for routing queue processor queries
-        CREATE INDEX IF NOT EXISTS idx_routing_log_queue
-            ON routing_log(status, attempts, queued_at)
-            WHERE status IN ('queued', 'failed') AND attempts < 3;
+        -- Routing queue: retry scheduling + send leases (replaces the fixed 3-attempt limit)
+        ALTER TABLE routing_log ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;
+        ALTER TABLE routing_log ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+        DROP INDEX IF EXISTS idx_routing_log_queue;
+        -- Legacy failures (old 3-attempt rule, no retry schedule) stay terminal after upgrade
+        -- rather than being re-sent automatically; they can still be resent from the UI.
+        UPDATE routing_log SET status = 'dead'
+        WHERE status = 'failed' AND attempts >= 3 AND next_attempt_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_routing_log_ready
+            ON routing_log(queued_at)
+            WHERE status IN ('queued', 'failed');
+        CREATE INDEX IF NOT EXISTS idx_routing_log_sending
+            ON routing_log(claimed_at)
+            WHERE status = 'sending';
 
         -- Foreign key indexes (critical for JOIN and CASCADE performance at scale)
         CREATE INDEX IF NOT EXISTS idx_exams_patient_id ON exams(patient_id);
@@ -250,6 +260,26 @@ public static class SchemaInitializer
         -- Non-destructive migration: agent staging backlog (reported via heartbeat)
         ALTER TABLE agents ADD COLUMN IF NOT EXISTS staging_backlog INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE agents ADD COLUMN IF NOT EXISTS staging_oldest_seconds INTEGER NOT NULL DEFAULT 0;
+
+        -- Remote routing: study stability window + late-instance tracking
+        ALTER TABLE remote_routing_log ADD COLUMN IF NOT EXISTS last_instance_at TIMESTAMPTZ;
+        ALTER TABLE remote_routing_log ADD COLUMN IF NOT EXISTS resend_after_ack BOOLEAN NOT NULL DEFAULT FALSE;
+
+        -- One active remote route per study × destination. Older duplicates (created by
+        -- the previous racy check-then-insert) are retired before the index is built.
+        UPDATE remote_routing_log r SET status = 'superseded'
+        WHERE r.status IN ('waiting', 'published', 'claimed')
+          AND EXISTS (SELECT 1 FROM remote_routing_log r2
+                      WHERE r2.study_uid = r.study_uid
+                        AND r2.destination_id IS NOT DISTINCT FROM r.destination_id
+                        AND r2.status IN ('waiting', 'published', 'claimed')
+                        AND r2.id < r.id);
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_remote_routing_active
+            ON remote_routing_log(study_uid, destination_id)
+            WHERE status IN ('waiting', 'published', 'claimed');
+        CREATE INDEX IF NOT EXISTS idx_remote_routing_waiting
+            ON remote_routing_log(last_instance_at)
+            WHERE status = 'waiting';
 
         -- Partial index for pending remote routes (used by polling endpoint)
         CREATE INDEX IF NOT EXISTS idx_remote_routing_log_pending

@@ -122,6 +122,10 @@ public class RoutingLogEntry
     public string? LastError { get; set; }
     public DateTime? QueuedAt { get; set; }
     public DateTime? SentAt { get; set; }
+    /// <summary>Earliest time a 'failed' entry may be retried (exponential backoff).</summary>
+    public DateTime? NextAttemptAt { get; set; }
+    /// <summary>Lease timestamp while 'sending'; expired leases are re-queued.</summary>
+    public DateTime? ClaimedAt { get; set; }
 
     public Instance? Instance { get; set; }
     public RoutingRule? Rule { get; set; }
@@ -143,6 +147,10 @@ public class RemoteRoutingLogEntry
     public DateTime? PublishedAt { get; set; }
     public DateTime? ClaimedAt { get; set; }
     public DateTime? CompletedAt { get; set; }
+    /// <summary>Last time an instance of this study arrived; drives the stability window.</summary>
+    public DateTime? LastInstanceAt { get; set; }
+    /// <summary>Instances arrived while the agent was delivering; re-route after the ack.</summary>
+    public bool ResendAfterAck { get; set; }
 
     public RoutingRule? Rule { get; set; }
     public AeDestination? Destination { get; set; }

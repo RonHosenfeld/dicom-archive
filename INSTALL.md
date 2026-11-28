@@ -255,6 +255,32 @@ MAX_FILE_BYTES=0
 
 ---
 
+### Ingest & routing reliability settings (.NET server)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MAX_UPLOAD_BYTES` | `10737418240` (10 GiB) | Largest single instance accepted by `/ingest/upload`. Must exceed your largest DBT / multi-frame object. |
+| `ROUTING_MAX_ATTEMPTS` | `30` | Attempts before a direct route is marked `dead`. Retries back off 30 s → 1 h, so 30 attempts ≈ 24 h. |
+| `ROUTING_SEND_LEASE_MINUTES` | `15` | A route stuck in `sending` longer than this (e.g. after a crash) is re-queued. |
+| `REMOTE_STABILITY_SECONDS` | `120` | A study must receive no new instances for this long before it is published to a remote agent. |
+
+**Instance lifecycle:** `pending` (metadata registered) → `uploaded` (bytes stored and
+SHA-256 verified by the server) → `stored` (confirmed; routing evaluated).
+
+**Agent staging is the durability boundary.** The agent fsyncs each received object
+(`<uid>.dcm` + `<uid>.json`) to `STAGING_PATH` before answering the modality, and only
+deletes it once the server confirms it stored. Staging survives agent and server restarts;
+the agent re-scans it on startup and every 30 s. Put `STAGING_PATH` on a persistent
+volume, and alert on the `staging_backlog` / `staging_oldest_seconds` values reported in
+`GET /api/agents`.
+
+**Routing statuses:** `queued` → `sending` → `success`; failures become `failed` (retry
+scheduled) and finally `dead`. Use **Resend All Failed** in the UI to retry `failed`
+and `dead` routes. Remote routes: `waiting` (study still arriving) → `published` →
+`claimed` → `delivered`.
+
+---
+
 ## 6. Starting the System
 
 ### Start all services
