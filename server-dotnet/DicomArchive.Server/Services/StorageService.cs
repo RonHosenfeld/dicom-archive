@@ -170,6 +170,75 @@ public class StorageService(IConfiguration config, ILogger<StorageService> logge
         }
     }
 
+    // ── Streaming reads (no temp copies, no buffering) ────────────────────────
+
+    /// <summary>
+    /// For the local backend, the absolute path of the stored blob (or null if it does
+    /// not exist). Lets callers read straight from the NAS / filesystem without copying.
+    /// Always null for remote backends.
+    /// </summary>
+    public string? TryGetLocalPath(string blobKey)
+    {
+        if (!_backend.Equals("local", StringComparison.OrdinalIgnoreCase)) return null;
+        var path = Path.GetFullPath(ResolveLocalPath(blobKey));
+        return File.Exists(path) ? path : null;
+    }
+
+    /// <summary>
+    /// Opens the blob for sequential reading. Caller disposes the stream.
+    /// Throws <see cref="FileNotFoundException"/> if the blob is missing.
+    /// </summary>
+    public async Task<(Stream Stream, long? Length)> OpenReadAsync(string blobKey, CancellationToken ct = default)
+    {
+        switch (_backend.ToLower())
+        {
+            case "local":
+            {
+                var path = ResolveLocalPath(blobKey);
+                if (!File.Exists(path))
+                    throw new FileNotFoundException($"Blob not found: {path}");
+                // FileShare.Delete: an atomic re-ingest (rename over this path) never blocks on readers.
+                var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.Read | FileShare.Delete, 1 << 16,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                return (fs, fs.Length);
+            }
+            case "azure":
+            {
+                var blob = GetBlobContainer().GetBlobClient(blobKey);
+                try
+                {
+                    var props = await blob.GetPropertiesAsync(cancellationToken: ct);
+                    var stream = await blob.OpenReadAsync(cancellationToken: ct);
+                    return (stream, props.Value.ContentLength);
+                }
+                catch (Azure.RequestFailedException ex) when (ex.Status == 404)
+                {
+                    throw new FileNotFoundException($"Azure blob not found: {blobKey}", ex);
+                }
+            }
+            case "s3":
+                throw new NotImplementedException("S3 storage: not yet implemented.");
+            default:
+                throw new InvalidOperationException($"Unknown STORAGE_BACKEND: {_backend}");
+        }
+    }
+
+    /// <summary>
+    /// A file on local disk holding the blob, for libraries that need a path (fo-dicom).
+    /// Local backend: the stored file itself, no copy. Remote backends: a temp download
+    /// that is deleted when the handle is disposed.
+    /// </summary>
+    public async Task<LocalBlobFile> GetLocalFileAsync(string blobKey)
+    {
+        var direct = TryGetLocalPath(blobKey);
+        if (direct is not null)
+            return new LocalBlobFile(direct, isTemporary: false);
+        if (_backend.Equals("local", StringComparison.OrdinalIgnoreCase))
+            throw new FileNotFoundException($"Blob not found: {ResolveLocalPath(blobKey)}");
+        return new LocalBlobFile(await FetchToTempAsync(blobKey), isTemporary: true);
+    }
+
     public async Task<string> FetchToTempAsync(string blobKey)
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"dcm_{Guid.NewGuid():N}.dcm");
@@ -297,5 +366,18 @@ internal sealed class HashingReadStream(Stream inner) : Stream
     {
         if (disposing) _hash.Dispose();
         base.Dispose(disposing);
+    }
+}
+
+/// <summary>Path to a blob on local disk; deletes it on dispose only if it was a temp download.</summary>
+public sealed class LocalBlobFile(string path, bool isTemporary) : IDisposable
+{
+    public string Path { get; } = path;
+    public bool IsTemporary { get; } = isTemporary;
+
+    public void Dispose()
+    {
+        if (IsTemporary)
+            try { File.Delete(Path); } catch { /* best effort */ }
     }
 }
