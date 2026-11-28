@@ -14,7 +14,8 @@ record DestinationIn(string Name, string AeTitle, string Host, int Port, string?
 record RuleIn(string Name, int Priority, bool Enabled, string? MatchModality, string? MatchAeTitle, string? MatchReceivingAe, string? MatchBodyPart, string? MatchDescriptionPattern, string? MatchReferringPattern, bool OnReceive, string? Description, List<int> DestinationIds);
 
 // StudyEndpoints
-record StudySummary(int Id, string StudyUid, DateOnly? StudyDate, string? Accession, string? Description, string? Modality, string PatientId, string? PatientName, DateOnly? BirthDate, int SeriesCount, int InstanceCount);
+record StudySummary(int Id, string StudyUid, DateOnly? StudyDate, string? Accession, string? Description, string? Modality, string PatientId, string? PatientName, DateOnly? BirthDate, int SeriesCount, int InstanceCount,
+    List<string> Modalities, string PatientIssuer, bool PatientIdMissing);
 record StatsResult(long TotalPatients, long TotalStudies, long TotalSeries, long TotalInstances, long TotalBytes,
     long RoutesOk, long RoutesFailed, long RoutesQueued,
     long RemotePublished, long RemoteClaimed, long RemoteDelivered);

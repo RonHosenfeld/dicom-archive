@@ -4,6 +4,10 @@ public class Patient
 {
     public int Id { get; set; }
     public string PatientId { get; set; } = "";
+    /// <summary>Issuer of Patient ID (assigning authority). Identity = (PatientId, Issuer).</summary>
+    public string Issuer { get; set; } = "";
+    /// <summary>True for per-study placeholders created when an instance carried no PatientID.</summary>
+    public bool IdMissing { get; set; }
     public string? Name { get; set; }
     public DateOnly? BirthDate { get; set; }
     public string? Sex { get; set; }
@@ -21,7 +25,10 @@ public class Exam
     public string? StudyTime { get; set; }
     public string? Accession { get; set; }
     public string? Description { get; set; }
+    /// <summary>Primary (image) modality of the study.</summary>
     public string? Modality { get; set; }
+    /// <summary>Every modality present in the study (union over all series).</summary>
+    public List<string> Modalities { get; set; } = [];
     public string? ReferringPhysician { get; set; }
     public DateTime? CreatedAt { get; set; }
 
@@ -34,6 +41,7 @@ public class Series
     public int Id { get; set; }
     public int ExamId { get; set; }
     public string SeriesUid { get; set; } = "";
+    public string? Modality { get; set; }
     public int? SeriesNumber { get; set; }
     public DateOnly? SeriesDate { get; set; }
     public string? BodyPart { get; set; }
@@ -173,4 +181,20 @@ public class Agent
     public int StagingBacklog { get; set; }
     /// <summary>Age in seconds of the oldest un-confirmed staged instance (from heartbeat).</summary>
     public int StagingOldestSeconds { get; set; }
+}
+
+public class PatientIdentityConflict
+{
+    public int Id { get; set; }
+    public int? PatientId { get; set; }
+    public string StudyUid { get; set; } = "";
+    public string? InstanceUid { get; set; }
+    public string Field { get; set; } = "";
+    public string? ExistingValue { get; set; }
+    public string? IncomingValue { get; set; }
+    public string? SendingAe { get; set; }
+    public DateTime? DetectedAt { get; set; }
+    public bool Resolved { get; set; }
+
+    public Patient? Patient { get; set; }
 }

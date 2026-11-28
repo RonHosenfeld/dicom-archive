@@ -13,11 +13,12 @@ public static class SchemaInitializer
         CREATE TABLE IF NOT EXISTS patients (
             id          SERIAL PRIMARY KEY,
             patient_id  TEXT NOT NULL,
+            issuer      TEXT NOT NULL DEFAULT '',
+            id_missing  BOOLEAN NOT NULL DEFAULT FALSE,
             name        TEXT,
             birth_date  DATE,
             sex         CHAR(1),
-            created_at  TIMESTAMPTZ DEFAULT NOW(),
-            UNIQUE (patient_id)
+            created_at  TIMESTAMPTZ DEFAULT NOW()
         );
 
         CREATE TABLE IF NOT EXISTS exams (
@@ -200,6 +201,53 @@ public static class SchemaInitializer
             ALTER TABLE routing_rules ADD COLUMN match_referring_pattern TEXT;
           END IF;
         END $$;
+
+        -- ── Patient identity: (patient_id, issuer) replaces patient_id-only uniqueness ──
+        ALTER TABLE patients ADD COLUMN IF NOT EXISTS issuer TEXT NOT NULL DEFAULT '';
+        ALTER TABLE patients ADD COLUMN IF NOT EXISTS id_missing BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE patients DROP CONSTRAINT IF EXISTS patients_patient_id_key;
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_patients_identity ON patients(patient_id, issuer);
+
+        -- Split the legacy catch-all "UNKNOWN" patient: one placeholder patient per study.
+        INSERT INTO patients (patient_id, issuer, id_missing, created_at)
+        SELECT 'UNKNOWN', 'urn:missing-patient-id:' || e.study_uid, TRUE, NOW()
+        FROM exams e JOIN patients p ON p.id = e.patient_id
+        WHERE p.patient_id IN ('UNKNOWN', '') AND p.issuer = ''
+        ON CONFLICT (patient_id, issuer) DO NOTHING;
+        UPDATE exams e SET patient_id = np.id
+        FROM patients p, patients np
+        WHERE p.id = e.patient_id AND p.patient_id IN ('UNKNOWN', '') AND p.issuer = ''
+          AND np.patient_id = 'UNKNOWN' AND np.issuer = 'urn:missing-patient-id:' || e.study_uid;
+        DELETE FROM patients p
+        WHERE p.patient_id IN ('UNKNOWN', '') AND p.issuer = ''
+          AND NOT EXISTS (SELECT 1 FROM exams e WHERE e.patient_id = p.id);
+
+        CREATE TABLE IF NOT EXISTS patient_identity_conflicts (
+            id             SERIAL PRIMARY KEY,
+            patient_id     INTEGER REFERENCES patients(id) ON DELETE CASCADE,
+            study_uid      TEXT NOT NULL,
+            instance_uid   TEXT,
+            field          TEXT NOT NULL,
+            existing_value TEXT,
+            incoming_value TEXT,
+            sending_ae     TEXT,
+            detected_at    TIMESTAMPTZ DEFAULT NOW(),
+            resolved       BOOLEAN NOT NULL DEFAULT FALSE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_identity_conflict
+            ON patient_identity_conflicts(patient_id, study_uid, field);
+        CREATE INDEX IF NOT EXISTS idx_identity_conflicts_open
+            ON patient_identity_conflicts(patient_id) WHERE NOT resolved;
+
+        -- ── Modalities: per-series modality + every modality in the study ──
+        ALTER TABLE series ADD COLUMN IF NOT EXISTS modality TEXT;
+        ALTER TABLE exams ADD COLUMN IF NOT EXISTS modalities TEXT[] NOT NULL DEFAULT ARRAY[]::text[];
+        UPDATE exams SET modalities = ARRAY[modality]
+        WHERE cardinality(modalities) = 0 AND COALESCE(modality, '') <> '';
+        CREATE INDEX IF NOT EXISTS idx_exams_modalities ON exams USING gin (modalities);
+
+        -- Prior lookup: a patient's studies newest-first
+        CREATE INDEX IF NOT EXISTS idx_exams_patient_date ON exams(patient_id, study_date DESC);
 
         -- Trigram extension + indexes for fast ILIKE searches
         CREATE EXTENSION IF NOT EXISTS pg_trgm;

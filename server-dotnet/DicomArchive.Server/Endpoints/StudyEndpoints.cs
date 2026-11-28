@@ -14,6 +14,8 @@ public static class StudyEndpoints
         app.MapGet("/api/instances/{instanceUid}", GetInstance);
         app.MapGet("/api/instances/{instanceUid}/file", DownloadInstance);
         app.MapGet("/api/stats", GetStats);
+        app.MapGet("/api/identity-conflicts", ListIdentityConflicts);
+        app.MapPost("/api/identity-conflicts/{id:int}/resolve", ResolveIdentityConflict);
     }
 
     static async Task<IResult> ListStudies(
@@ -38,7 +40,10 @@ public static class StudyEndpoints
             );
         }
         if (!string.IsNullOrEmpty(modality))
-            q = q.Where(e => e.Modality == modality.ToUpper());
+        {
+            var m = modality.ToUpper();
+            q = q.Where(e => e.Modalities.Contains(m) || e.Modality == m);
+        }
         if (DateOnly.TryParse(date_from, out var df))
             q = q.Where(e => e.StudyDate >= df);
         if (DateOnly.TryParse(date_to, out var dt))
@@ -53,7 +58,8 @@ public static class StudyEndpoints
                 e.Description, e.Modality,
                 e.Patient.PatientId, e.Patient.Name, e.Patient.BirthDate,
                 e.SeriesList.Count,
-                e.SeriesList.Sum(s => s.Instances.Count)
+                e.SeriesList.Sum(s => s.Instances.Count),
+                e.Modalities, e.Patient.Issuer, e.Patient.IdMissing
             ))
             .ToListAsync();
 
@@ -114,6 +120,35 @@ public static class StudyEndpoints
         File.Delete(path);
 
         return Results.File(bytes, "application/dicom", $"{instanceUid}.dcm");
+    }
+
+    /// <summary>
+    /// Unresolved patient-identity inconsistencies (DOB/sex mismatch, a study claimed by
+    /// two patients). Patients listed here must not be used for automatic prior routing
+    /// until a person has reviewed and resolved the conflict.
+    /// </summary>
+    static async Task<IResult> ListIdentityConflicts(ArchiveDbContext db, bool include_resolved = false, int limit = 200)
+    {
+        var rows = await db.IdentityConflicts
+            .Where(c => include_resolved || !c.Resolved)
+            .OrderByDescending(c => c.DetectedAt)
+            .Take(Math.Min(limit, 1000))
+            .Select(c => new {
+                c.Id, c.Field, c.ExistingValue, c.IncomingValue, c.StudyUid, c.InstanceUid,
+                c.SendingAe, c.DetectedAt, c.Resolved,
+                PatientId     = c.Patient != null ? c.Patient.PatientId : null,
+                PatientIssuer = c.Patient != null ? c.Patient.Issuer : null,
+                PatientName   = c.Patient != null ? c.Patient.Name : null,
+            })
+            .ToListAsync();
+        return Results.Ok(rows);
+    }
+
+    static async Task<IResult> ResolveIdentityConflict(ArchiveDbContext db, int id)
+    {
+        var n = await db.IdentityConflicts.Where(c => c.Id == id)
+            .ExecuteUpdateAsync(s => s.SetProperty(c => c.Resolved, true));
+        return n == 0 ? Results.NotFound() : Results.Ok(new { ok = true });
     }
 
     static async Task<IResult> GetStats(ArchiveDbContext db)

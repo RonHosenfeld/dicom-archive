@@ -81,6 +81,9 @@ MAX_BYTES      = int(os.getenv("MAX_FILE_BYTES", "0"))  # 0 = unlimited
 SERVER_URL     = os.getenv("SERVER_URL", os.getenv("ROUTER_URL", "")).rstrip("/")
 AGENT_API_KEY  = os.getenv("AGENT_API_KEY", "")
 UPLOAD_WORKERS = int(os.getenv("UPLOAD_WORKERS", "4"))
+# Assigning authority used when a modality does not send (0010,0021) Issuer of Patient ID.
+# Set one value per site/MRN domain so equal PatientIDs from different sites stay distinct.
+DEFAULT_PATIENT_ID_ISSUER = os.getenv("DEFAULT_PATIENT_ID_ISSUER", "").strip()
 
 REMOTE_ROUTING_ENABLED = os.getenv("REMOTE_ROUTING_ENABLED", "false").lower() in ("true", "1", "yes")
 PULL_WORKERS = int(os.getenv("PULL_WORKERS", "2"))
@@ -167,6 +170,16 @@ def _heartbeat_loop(interval: int = 60):
 _instance_counter = {"since_last": 0}
 
 
+# SOP Class UID roots for storage objects that never contain pixel data.
+NON_IMAGE_SOP_CLASS_PREFIXES = (
+    "1.2.840.10008.5.1.4.1.1.88.",    # Structured Reports (incl. Mammography CAD, KO, dose)
+    "1.2.840.10008.5.1.4.1.1.11.",    # Presentation States
+    "1.2.840.10008.5.1.4.1.1.104.",   # Encapsulated PDF / CDA / STL
+    "1.2.840.10008.5.1.4.1.1.66",     # Raw Data, Spatial Registration, Fiducials
+    "1.2.840.10008.5.1.4.1.1.9.",     # Waveforms
+)
+
+
 # ── DICOM validation ──────────────────────────────────────────────────────────
 
 def validate(ds, size: int) -> tuple[bool, str]:
@@ -174,7 +187,11 @@ def validate(ds, size: int) -> tuple[bool, str]:
         if not hasattr(ds, tag):
             return False, f"Missing {tag}"
 
-    if not hasattr(ds, "PixelData"):
+    # Image objects must carry pixel data; non-image objects that belong in a study
+    # (CAD / dose SRs, key-object selections, presentation states, encapsulated
+    # documents, raw data) legitimately do not.
+    has_pixels = any(hasattr(ds, kw) for kw in ("PixelData", "FloatPixelData", "DoubleFloatPixelData"))
+    if not has_pixels and not str(getattr(ds, "SOPClassUID", "")).startswith(NON_IMAGE_SOP_CLASS_PREFIXES):
         return False, "No PixelData"
 
     if MAX_BYTES > 0:
@@ -234,8 +251,14 @@ def handle_store(event):
         metadata = {
             "ae_title":        AE_TITLE,
             "sending_ae":      sending_ae,
-            "patient_id":      str(getattr(ds, "PatientID", "UNKNOWN")),
+            # None (not "UNKNOWN") when absent — the server gives each such study its
+            # own placeholder patient instead of merging them.
+            "patient_id":      str(getattr(ds, "PatientID", "") or "").strip() or None,
+            "issuer_of_patient_id": (str(getattr(ds, "IssuerOfPatientID", "") or "").strip()
+                                     or DEFAULT_PATIENT_ID_ISSUER or None),
             "patient_name":    str(getattr(ds, "PatientName", "")) or None,
+            "patient_birth_date": str(getattr(ds, "PatientBirthDate", "") or "") or None,
+            "patient_sex":     str(getattr(ds, "PatientSex", "") or "") or None,
             "study_uid":       str(ds.StudyInstanceUID),
             "study_date":      study_date,
             "series_uid":      str(ds.SeriesInstanceUID),
