@@ -105,6 +105,8 @@ public class RoutingRule
     public bool OnReceive { get; set; }
 
     // ── Prior routing: when this rule first matches a study, also send that patient's priors ──
+    /// <summary>Also send priors when an HL7 order for a matching procedure is received (Phase 7).</summary>
+    public bool OnOrder { get; set; }
     /// <summary>How many prior studies to send (null / 0 = none).</summary>
     public int? PriorCount { get; set; }
     /// <summary>Prior must contain one of these modalities; null = the rule's modality, else the trigger study's.</summary>
@@ -290,6 +292,10 @@ public class PriorRouteRequest
     public string? Detail { get; set; }
     public DateTime? CreatedAt { get; set; }
     public DateTime? ProcessedAt { get; set; }
+    /// <summary>Not processed before this time (orders: scheduled time minus the lead time).</summary>
+    public DateTime? NotBefore { get; set; }
+    /// <summary>Modality of the triggering order (no trigger study exists yet).</summary>
+    public string? TriggerModality { get; set; }
 
     public Patient? Patient { get; set; }
     public RoutingRule? Rule { get; set; }
@@ -311,4 +317,63 @@ public class PriorRouteItem
     public int InstancesAlreadySent { get; set; }
     /// <summary>direct: queued per instance; remote: study published to the agent; or already_delivered.</summary>
     public string Action { get; set; } = "";
+}
+
+/// <summary>Every inbound HL7 message, stored before it is acknowledged.</summary>
+public class Hl7MessageLog
+{
+    public long Id { get; set; }
+    public DateTime? ReceivedAt { get; set; }
+    public string Transport { get; set; } = "mllp";
+    public string? RemoteAddress { get; set; }
+    public string? SendingApplication { get; set; }
+    public string? SendingFacility { get; set; }
+    public string? MessageType { get; set; }
+    public string? ControlId { get; set; }
+    /// <summary>received | processed | ignored | duplicate | error</summary>
+    public string Status { get; set; } = "received";
+    public string? AckCode { get; set; }
+    public string? Error { get; set; }
+    public string Raw { get; set; } = "";
+}
+
+/// <summary>An imaging order received from the RIS.</summary>
+public class ImagingOrder
+{
+    public int Id { get; set; }
+    /// <summary>"{sending facility}|{accession, else filler, else placer number}"</summary>
+    public string OrderKey { get; set; } = "";
+    public string? SendingFacility { get; set; }
+    public string? Accession { get; set; }
+    public string? PlacerNumber { get; set; }
+    public string? FillerNumber { get; set; }
+    public string PatientMrn { get; set; } = "";
+    public string PatientIssuer { get; set; } = "";
+    public string? PatientName { get; set; }
+    public DateOnly? BirthDate { get; set; }
+    public string? Sex { get; set; }
+    public int? PatientId { get; set; }
+    public string? ProcedureCode { get; set; }
+    public string? ProcedureDescription { get; set; }
+    public string? Modality { get; set; }
+    public string? OrderingProvider { get; set; }
+    public DateTime? ScheduledAt { get; set; }
+    public string? StudyUid { get; set; }
+    /// <summary>scheduled | in_progress | held | completed | cancelled</summary>
+    public string Status { get; set; } = "scheduled";
+    public string? OrderControl { get; set; }
+    public string? Detail { get; set; }
+    public long? LastMessageId { get; set; }
+    public DateTime? CreatedAt { get; set; }
+    public DateTime? UpdatedAt { get; set; }
+}
+
+/// <summary>Maps a RIS procedure code (exact) or description (regex) to a DICOM modality.</summary>
+public class ProcedureModalityMapping
+{
+    public int Id { get; set; }
+    public string? ProcedureCode { get; set; }
+    public string? DescriptionPattern { get; set; }
+    public string Modality { get; set; } = "";
+    public DateTime? CreatedAt { get; set; }
 }

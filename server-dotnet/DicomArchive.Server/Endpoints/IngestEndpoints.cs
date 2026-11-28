@@ -237,6 +237,24 @@ public static class IngestEndpoints
             await RecordIdentityConflictAsync(db, logger, examPatientId, body, "study_patient",
                 $"patients.id={examPatientId}", $"patients.id={patientId} ({identity.PatientId}^{identity.Issuer})");
 
+        // ── Link the study to its HL7 order (same accession, same patient) ──
+        // Marks the order completed and releases any order-triggered prior request that is
+        // still waiting for its lead time: the exam is here, priors are needed now.
+        if (!string.IsNullOrWhiteSpace(body.AccessionNumber))
+        {
+            await db.Database.ExecuteSqlRawAsync("""
+                WITH o AS (
+                    UPDATE orders
+                    SET study_uid = {0}, updated_at = NOW(),
+                        status = CASE WHEN status IN ('scheduled', 'in_progress', 'held') THEN 'completed' ELSE status END
+                    WHERE accession = {1} AND patient_id = {2} AND study_uid IS NULL
+                    RETURNING order_key)
+                UPDATE prior_route_requests r SET not_before = NOW()
+                FROM o
+                WHERE r.trigger_key = 'ORDER:' || o.order_key AND r.status = 'pending' AND r.not_before > NOW()
+                """, body.StudyUid ?? "", body.AccessionNumber.Trim(), patientId);
+        }
+
         // ── Upsert series ──
         var seriesId = await UpsertReturningIdAsync(db, """
             INSERT INTO series (exam_id, series_uid, body_part, modality,

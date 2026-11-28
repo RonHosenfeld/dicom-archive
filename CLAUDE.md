@@ -47,6 +47,11 @@ dotnet build DicomArchive.slnx
 dotnet run --project server-dotnet/DicomArchive.Server
 ```
 
+### Tests
+```bash
+dotnet test tests/DicomArchive.Server.Tests   # HL7 parser, order extraction, order rules
+```
+
 ### Rebuild after changes
 ```bash
 docker compose down && docker compose build --no-cache && docker compose up -d

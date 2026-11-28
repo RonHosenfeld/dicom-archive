@@ -12,7 +12,8 @@ record DestinationIn(string Name, string AeTitle, string Host, int Port, string?
 
 // RuleEndpoints
 record RuleIn(string Name, int Priority, bool Enabled, string? MatchModality, string? MatchAeTitle, string? MatchReceivingAe, string? MatchBodyPart, string? MatchDescriptionPattern, string? MatchReferringPattern, bool OnReceive, string? Description, List<int> DestinationIds,
-    int? PriorCount = null, List<string>? PriorModalities = null, int? PriorMaxAgeYears = null, string? PriorDescriptionPattern = null);
+    int? PriorCount = null, List<string>? PriorModalities = null, int? PriorMaxAgeYears = null, string? PriorDescriptionPattern = null,
+    bool OnOrder = false);
 
 // StudyEndpoints
 record StudySummary(int Id, string StudyUid, DateOnly? StudyDate, string? Accession, string? Description, string? Modality, string PatientId, string? PatientName, DateOnly? BirthDate, int SeriesCount, int InstanceCount,
