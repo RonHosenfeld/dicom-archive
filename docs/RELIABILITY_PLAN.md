@@ -1,0 +1,71 @@
+# Storage & Routing Reliability Plan
+
+Goal: make the archive safe to run at 35 TB+ on NAS-attached storage, able to
+catalog pre-existing `.dcm` files in place, and able to route current exams
+together with rules-based priors (triggered by image receipt or by an HL7 order).
+
+## Where data can be lost today (pre-plan)
+
+```
+Modality ──C-STORE──▶ agent handle_store ──▶ staging ──▶ /ingest/prepare ─▶ /ingest/upload ─▶ /ingest/confirm ─▶ router
+                         ▲ "success" returned here — everything to the right must be durable and verified
+```
+
+| # | Finding | Status |
+|---|---------|--------|
+| 1 | Kestrel 30 MB default body limit rejects DBT / large MG uploads | **Fixed — Phase 1** |
+| 2 | Agent upload queue was in-memory only; files abandoned after 3 retries or an agent restart | **Fixed — Phase 1** |
+| 3 | Server never hashed the bytes it stored (confirm compared agent hash to agent hash) | **Fixed — Phase 1** |
+| 4 | Agent re-encoded datasets and dropped the 128-byte preamble (non-Part-10 files) | **Fixed — Phase 1** |
+| 5 | Blob written directly to final path (partial files on crash) | **Fixed — Phase 1** |
+| 6 | Direct routes dead after 3 attempts ~30 s apart; `sending` rows orphaned after crash | Phase 2 |
+| 7 | Remote routes published on the *first* instance → partial studies delivered | Phase 2 |
+| 8 | WADO / download buffer whole files in memory (≈3× object size) | Phase 4 |
+| 9 | Patient identity = PatientID only (no issuer); `UNKNOWN` bucket merges patients | Phase 3 |
+| 10 | `exams.modality` taken from first instance only | Phase 3 |
+| 11 | Queue claim not safe across multiple server instances | Phase 2 |
+
+## Phases
+
+### Phase 1 — Ingest durability ✅
+- Upload endpoint limit configurable via `MAX_UPLOAD_BYTES` (default 10 GiB).
+- `StorageService.StoreFromStreamAsync` hashes while streaming, writes `.partial`,
+  fsyncs, verifies size + SHA-256 against `/prepare`, then atomically renames.
+- Instance lifecycle `pending → uploaded → stored`; confirm requires a verified upload
+  and is idempotent (no double routing on retried confirms).
+- `/prepare` short-circuits identical re-sends (`already_stored`).
+- Agent stores the exact received bytes (`event.encoded_dataset()`), fsyncs a
+  `.dcm` + `.json` sidecar before answering the modality, rebuilds its queue from
+  staging on startup, sweeps every 30 s with exponential backoff and no retry cap,
+  and reports backlog in heartbeats (`agents.staging_backlog`, `staging_oldest_seconds`).
+
+### Phase 2 — Routing reliability
+- Exponential backoff with `next_attempt_at`; terminal `dead` status after a
+  configurable attempt budget (default spans ~24 h) instead of 3 tries in 90 s.
+- Reset `sending` rows older than a lease timeout.
+- Claim queue rows with `FOR UPDATE SKIP LOCKED` (multi-instance safe).
+- Remote routes wait for study stability (no new instances for N seconds) and
+  are de-duplicated by a partial unique index.
+- Replace fire-and-forget `Task.Run` on scoped services with a singleton queue signal.
+
+### Phase 3 — Identity & metadata
+- Issuer of Patient ID on `patients`; stop merging `UNKNOWN`.
+- `exams.modalities TEXT[]` (union of all instance modalities).
+- `exams(patient_id, study_date DESC)` index.
+
+### Phase 4 — Streaming retrieval
+- Stream blobs from NAS/Azure directly to the response (no temp copy, no buffering).
+
+### Phase 5 — In-place catalog of existing files
+- `BackfillIndexer` background service: header-only parse (`FileReadOption.SkipLargeTags`),
+  `blob_key` = path relative to the storage root, COPY-batched upserts, resumable
+  checkpoint table, routing suppressed. SHA-256 computed later by a fixity job.
+
+### Phase 6 — Prior routing rules
+- Rule columns `prior_modalities`, `prior_count`, `prior_max_age_years`.
+- `PriorSelector` service; `study_route_jobs` with unique keys for idempotency.
+- `routing_log.priority` / `not_before` so priors never delay current exams.
+
+### Phase 7 — HL7 order-triggered priors
+- MLLP listener (ORM^O01 / OMI^O23), `orders` table, procedure-code → modality map,
+  reuses `PriorSelector`; cancel handling; link order ↔ study by accession.
