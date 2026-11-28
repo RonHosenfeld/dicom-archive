@@ -43,6 +43,8 @@ services:
     volumes:
       # Archive storage: a local directory or a NAS mount on the host (NFS/SMB)
       - ${ARCHIVE_STORAGE_PATH:-./data/received}:/data/received
+      # Existing DICOM archives to catalog in place (read-only), e.g. a NAS export:
+      # - /mnt/nas/old-pacs:/import/old-pacs:ro
     environment:
       ConnectionStrings__dicom-archive: "Host=postgres;Port=5432;Database=dicom_archive;Username=dicom;Password=${POSTGRES_PASSWORD:-changeme}"
       STORAGE_BACKEND: local
@@ -51,6 +53,8 @@ services:
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10737418240}
       ROUTING_MAX_ATTEMPTS: ${ROUTING_MAX_ATTEMPTS:-30}
       REMOTE_STABILITY_SECONDS: ${REMOTE_STABILITY_SECONDS:-120}
+      # Directories under which storage volumes may be registered for bulk import
+      IMPORT_ALLOWED_ROOTS: ${IMPORT_ALLOWED_ROOTS:-/import}
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
       interval: 15s

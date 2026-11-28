@@ -7,6 +7,9 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
     public DbSet<Patient> Patients => Set<Patient>();
     public DbSet<Exam> Exams => Set<Exam>();
     public DbSet<PatientIdentityConflict> IdentityConflicts => Set<PatientIdentityConflict>();
+    public DbSet<StorageVolume> StorageVolumes => Set<StorageVolume>();
+    public DbSet<ImportJob> ImportJobs => Set<ImportJob>();
+    public DbSet<ImportFile> ImportFiles => Set<ImportFile>();
     public DbSet<Series> Series => Set<Series>();
     public DbSet<Instance> Instances => Set<Instance>();
     public DbSet<AeDestination> AeDestinations => Set<AeDestination>();
@@ -196,6 +199,57 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(c => c.DetectedAt).HasColumnName("detected_at");
             e.Property(c => c.Resolved).HasColumnName("resolved");
             e.HasOne(c => c.Patient).WithMany().HasForeignKey(c => c.PatientId);
+        });
+
+        // ── storage_volumes / import_jobs / import_files ──
+        modelBuilder.Entity<StorageVolume>(e =>
+        {
+            e.ToTable("storage_volumes");
+            e.Property(v => v.Id).HasColumnName("id");
+            e.Property(v => v.Name).HasColumnName("name");
+            e.Property(v => v.RootPath).HasColumnName("root_path");
+            e.Property(v => v.Description).HasColumnName("description");
+            e.Property(v => v.CreatedAt).HasColumnName("created_at");
+        });
+        modelBuilder.Entity<ImportJob>(e =>
+        {
+            e.ToTable("import_jobs");
+            e.Property(j => j.Id).HasColumnName("id");
+            e.Property(j => j.VolumeId).HasColumnName("volume_id");
+            e.Property(j => j.SubPath).HasColumnName("sub_path");
+            e.Property(j => j.DefaultIssuer).HasColumnName("default_issuer");
+            e.Property(j => j.ComputeSha256).HasColumnName("compute_sha256");
+            e.Property(j => j.Workers).HasColumnName("workers");
+            e.Property(j => j.Status).HasColumnName("status");
+            e.Property(j => j.FilesSeen).HasColumnName("files_seen");
+            e.Property(j => j.FilesSkipped).HasColumnName("files_skipped");
+            e.Property(j => j.FilesIndexed).HasColumnName("files_indexed");
+            e.Property(j => j.FilesDuplicate).HasColumnName("files_duplicate");
+            e.Property(j => j.FilesNotDicom).HasColumnName("files_not_dicom");
+            e.Property(j => j.FilesFailed).HasColumnName("files_failed");
+            e.Property(j => j.BytesIndexed).HasColumnName("bytes_indexed");
+            e.Property(j => j.CurrentPath).HasColumnName("current_path");
+            e.Property(j => j.LastError).HasColumnName("last_error");
+            e.Property(j => j.CreatedAt).HasColumnName("created_at");
+            e.Property(j => j.StartedAt).HasColumnName("started_at");
+            e.Property(j => j.FinishedAt).HasColumnName("finished_at");
+            e.Property(j => j.UpdatedAt).HasColumnName("updated_at");
+            e.HasOne(j => j.Volume).WithMany().HasForeignKey(j => j.VolumeId);
+        });
+        modelBuilder.Entity<ImportFile>(e =>
+        {
+            e.ToTable("import_files");
+            e.Property(f => f.Id).HasColumnName("id");
+            e.Property(f => f.VolumeId).HasColumnName("volume_id");
+            e.Property(f => f.JobId).HasColumnName("job_id");
+            e.Property(f => f.DirPath).HasColumnName("dir_path");
+            e.Property(f => f.RelPath).HasColumnName("rel_path");
+            e.Property(f => f.SizeBytes).HasColumnName("size_bytes");
+            e.Property(f => f.Mtime).HasColumnName("mtime");
+            e.Property(f => f.Status).HasColumnName("status");
+            e.Property(f => f.InstanceUid).HasColumnName("instance_uid");
+            e.Property(f => f.Error).HasColumnName("error");
+            e.Property(f => f.ProcessedAt).HasColumnName("processed_at");
         });
 
         // ── agents ──

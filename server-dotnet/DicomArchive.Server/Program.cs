@@ -41,8 +41,10 @@ builder.Services.AddAuthorizationBuilder()
 builder.Services.AddSingleton(RoutingOptions.FromConfiguration(builder.Configuration));
 builder.Services.AddSingleton<RoutingQueueSignal>();
 builder.Services.AddScoped<RouterService>();
+builder.Services.AddSingleton<StorageVolumeRegistry>();
 builder.Services.AddScoped<StorageService>();
 builder.Services.AddHostedService<QueueProcessorService>();
+builder.Services.AddHostedService<DicomArchive.Server.Services.Import.ImportService>();
 builder.Services.AddHealthChecks().AddCheck<StorageHealthCheck>("storage");
 builder.Services.AddHttpClient();
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
@@ -85,5 +87,6 @@ WadoEndpoints.Map(app);
 DicomHeaderEndpoints.Map(app);
 MetricsEndpoints.Map(app);
 TestPacsEndpoints.Map(app);
+ImportEndpoints.Map(app);
 
 app.Run();

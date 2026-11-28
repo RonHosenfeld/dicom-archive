@@ -198,3 +198,58 @@ public class PatientIdentityConflict
 
     public Patient? Patient { get; set; }
 }
+
+/// <summary>A read-only directory tree of pre-existing DICOM files, cataloged in place.</summary>
+public class StorageVolume
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+    public string RootPath { get; set; } = "";
+    public string? Description { get; set; }
+    public DateTime? CreatedAt { get; set; }
+}
+
+/// <summary>One crawl of a storage volume (or a sub-path of it).</summary>
+public class ImportJob
+{
+    public int Id { get; set; }
+    public int VolumeId { get; set; }
+    public string SubPath { get; set; } = "";
+    public string DefaultIssuer { get; set; } = "";
+    public bool ComputeSha256 { get; set; }
+    public int Workers { get; set; } = 8;
+    /// <summary>queued → running → completed | failed; paused / cancelled by the operator.</summary>
+    public string Status { get; set; } = "queued";
+    public long FilesSeen { get; set; }
+    public long FilesSkipped { get; set; }
+    public long FilesIndexed { get; set; }
+    public long FilesDuplicate { get; set; }
+    public long FilesNotDicom { get; set; }
+    public long FilesFailed { get; set; }
+    public long BytesIndexed { get; set; }
+    public string? CurrentPath { get; set; }
+    public string? LastError { get; set; }
+    public DateTime? CreatedAt { get; set; }
+    public DateTime? StartedAt { get; set; }
+    public DateTime? FinishedAt { get; set; }
+    public DateTime? UpdatedAt { get; set; }
+
+    public StorageVolume Volume { get; set; } = null!;
+}
+
+/// <summary>Per-file import outcome; also the checkpoint that makes crawls resumable and incremental.</summary>
+public class ImportFile
+{
+    public long Id { get; set; }
+    public int VolumeId { get; set; }
+    public int? JobId { get; set; }
+    public string DirPath { get; set; } = "";
+    public string RelPath { get; set; } = "";
+    public long? SizeBytes { get; set; }
+    public DateTime? Mtime { get; set; }
+    /// <summary>indexed | duplicate | not_dicom | failed</summary>
+    public string Status { get; set; } = "";
+    public string? InstanceUid { get; set; }
+    public string? Error { get; set; }
+    public DateTime? ProcessedAt { get; set; }
+}

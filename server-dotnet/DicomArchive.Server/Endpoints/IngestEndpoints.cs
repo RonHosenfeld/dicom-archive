@@ -656,13 +656,13 @@ public static class IngestEndpoints
 
     // ── Helpers ────────────────────────────────────────────────────────────────
 
-    private static string? NormaliseSex(string? val)
+    internal static string? NormaliseSex(string? val)
     {
         var v = val?.Trim().ToUpperInvariant();
         return v is "M" or "F" or "O" ? v : null;
     }
 
-    private static DateOnly? ParseDate(string? val)
+    internal static DateOnly? ParseDate(string? val)
     {
         if (string.IsNullOrEmpty(val) || val.Length != 8) return null;
         if (int.TryParse(val[..4], out var y) &&
@@ -728,11 +728,15 @@ public readonly record struct PatientIdentity(string PatientId, string Issuer, b
 {
     public const string MissingIssuerPrefix = "urn:missing-patient-id:";
 
-    public static PatientIdentity Resolve(PrepareRequest body)
+    public static PatientIdentity Resolve(PrepareRequest body) =>
+        Resolve(body.PatientId, body.IssuerOfPatientId, body.StudyUid ?? body.InstanceUid);
+
+    /// <summary>Shared by live ingest and the bulk importer so both file patients identically.</summary>
+    public static PatientIdentity Resolve(string? patientId, string? issuer, string? studyUid)
     {
-        var pid = body.PatientId?.Trim();
+        var pid = patientId?.Trim();
         if (string.IsNullOrEmpty(pid) || pid.Equals("UNKNOWN", StringComparison.OrdinalIgnoreCase))
-            return new("UNKNOWN", MissingIssuerPrefix + (body.StudyUid ?? body.InstanceUid ?? ""), true);
-        return new(pid, body.IssuerOfPatientId?.Trim() ?? "", false);
+            return new("UNKNOWN", MissingIssuerPrefix + (studyUid ?? ""), true);
+        return new(pid, issuer?.Trim() ?? "", false);
     }
 }
