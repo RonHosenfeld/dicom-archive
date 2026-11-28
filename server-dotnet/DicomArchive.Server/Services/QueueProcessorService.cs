@@ -11,7 +11,8 @@ namespace DicomArchive.Server.Services;
 ///   1. re-queue direct routes whose send lease expired (crash recovery)
 ///   2. reset stale remote-agent claims
 ///   3. publish remote routes for studies that have become stable
-///   4. drain due direct routes in batches
+///   4. select and enqueue priors for pending prior-route requests
+///   5. drain due direct routes in batches (current exams before priors)
 ///
 /// Uses IServiceScopeFactory to create a fresh scope per run — BackgroundService
 /// is Singleton, so it cannot directly inject Scoped services like RouterService.
@@ -40,6 +41,9 @@ public class QueueProcessorService(
                     await router.ResetExpiredSendLeasesAsync(stoppingToken);
                     await ResetStaleRemoteClaims(scope.ServiceProvider, stoppingToken);
                     await router.PromoteStableRemoteRoutesAsync(stoppingToken);
+                    // Turn prior-route requests into queued sends before draining the queue
+                    await scope.ServiceProvider.GetRequiredService<PriorRoutingService>()
+                        .ProcessPendingAsync(stoppingToken);
                 }
 
                 int processed;

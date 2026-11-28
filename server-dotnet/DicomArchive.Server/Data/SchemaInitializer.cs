@@ -296,6 +296,58 @@ public static class SchemaInitializer
         CREATE INDEX IF NOT EXISTS idx_import_files_dir ON import_files(volume_id, dir_path);
         CREATE INDEX IF NOT EXISTS idx_import_files_job_status ON import_files(job_id, status);
 
+        -- ── Prior routing ──
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS prior_count INTEGER;
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS prior_modalities TEXT[];
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS prior_max_age_years INTEGER;
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS prior_description_pattern TEXT;
+
+        -- First time a rule × destination matched a study: drives study-level actions
+        -- (companion-object catch-up, prior requests) exactly once per study.
+        CREATE TABLE IF NOT EXISTS study_rule_matches (
+            study_uid      TEXT NOT NULL,
+            rule_id        INTEGER NOT NULL REFERENCES routing_rules(id) ON DELETE CASCADE,
+            destination_id INTEGER NOT NULL REFERENCES ae_destinations(id) ON DELETE CASCADE,
+            matched_at     TIMESTAMPTZ DEFAULT NOW(),
+            PRIMARY KEY (study_uid, rule_id, destination_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS prior_route_requests (
+            id                SERIAL PRIMARY KEY,
+            trigger_type      TEXT NOT NULL,
+            trigger_key       TEXT NOT NULL,
+            trigger_study_uid TEXT,
+            trigger_accession TEXT,
+            patient_id        INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+            reference_date    DATE,
+            rule_id           INTEGER REFERENCES routing_rules(id) ON DELETE SET NULL,
+            destination_id    INTEGER REFERENCES ae_destinations(id) ON DELETE SET NULL,
+            status            TEXT NOT NULL DEFAULT 'pending',
+            priors_selected   INTEGER NOT NULL DEFAULT 0,
+            instances_queued  INTEGER NOT NULL DEFAULT 0,
+            detail            TEXT,
+            created_at        TIMESTAMPTZ DEFAULT NOW(),
+            processed_at      TIMESTAMPTZ
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_prior_route_request
+            ON prior_route_requests(trigger_key, rule_id, destination_id);
+        CREATE INDEX IF NOT EXISTS idx_prior_route_requests_pending
+            ON prior_route_requests(created_at) WHERE status = 'pending';
+
+        CREATE TABLE IF NOT EXISTS prior_route_items (
+            id                     SERIAL PRIMARY KEY,
+            request_id             INTEGER NOT NULL REFERENCES prior_route_requests(id) ON DELETE CASCADE,
+            rank                   INTEGER NOT NULL,
+            prior_study_uid        TEXT NOT NULL,
+            prior_study_date       DATE,
+            description            TEXT,
+            modalities             TEXT[] NOT NULL DEFAULT ARRAY[]::text[],
+            instances_queued       INTEGER NOT NULL DEFAULT 0,
+            instances_already_sent INTEGER NOT NULL DEFAULT 0,
+            action                 TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_prior_route_items_request ON prior_route_items(request_id);
+
         -- Trigram extension + indexes for fast ILIKE searches
         CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
@@ -316,8 +368,11 @@ public static class SchemaInitializer
         -- rather than being re-sent automatically; they can still be resent from the UI.
         UPDATE routing_log SET status = 'dead'
         WHERE status = 'failed' AND attempts >= 3 AND next_attempt_at IS NULL;
-        CREATE INDEX IF NOT EXISTS idx_routing_log_ready
-            ON routing_log(queued_at)
+        -- Send order: current exams (priority 100) ahead of priors (200)
+        ALTER TABLE routing_log ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 100;
+        DROP INDEX IF EXISTS idx_routing_log_ready;
+        CREATE INDEX IF NOT EXISTS idx_routing_log_ready_prio
+            ON routing_log(priority, queued_at)
             WHERE status IN ('queued', 'failed');
         CREATE INDEX IF NOT EXISTS idx_routing_log_sending
             ON routing_log(claimed_at)
