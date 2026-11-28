@@ -19,7 +19,12 @@ public static class IngestEndpoints
             .RequireAuthorization("AgentPolicy");
 
         group.MapPost("/prepare", Prepare);
-        group.MapPut("/upload/{instanceId:int}", Upload).DisableAntiforgery();
+        // DBT / multi-frame objects routinely exceed Kestrel's 30 MB default body limit.
+        // MAX_UPLOAD_BYTES (default 10 GiB) is applied to this endpoint only.
+        var maxUploadBytes = app.Configuration.GetValue<long?>("MAX_UPLOAD_BYTES") ?? 10L * 1024 * 1024 * 1024;
+        group.MapPut("/upload/{instanceId:int}", Upload)
+            .DisableAntiforgery()
+            .WithMetadata(new RequestSizeLimitAttribute(maxUploadBytes));
         group.MapPost("/confirm", Confirm);
 
         // Keep register/heartbeat under /ingest — agents need these too
@@ -79,6 +84,29 @@ public static class IngestEndpoints
     {
         if (string.IsNullOrEmpty(body.InstanceUid))
             return Results.BadRequest(new { ok = false, error = "Missing instance_uid" });
+
+        // Duplicate send of an identical, already-stored object (modality re-send,
+        // agent retry after a lost confirm response): nothing to upload, nothing to route.
+        if (!string.IsNullOrEmpty(body.Sha256))
+        {
+            var existing = await db.Instances.AsNoTracking()
+                .Where(i => i.InstanceUid == body.InstanceUid)
+                .Select(i => new { i.Id, i.Status, i.Sha256, i.BlobKey })
+                .FirstOrDefaultAsync();
+            if (existing is { Status: "stored" } &&
+                string.Equals(existing.Sha256, body.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogInformation("Prepare: instance {Uid} already stored with identical SHA-256 — skipping upload",
+                    body.InstanceUid);
+                return Results.Ok(new
+                {
+                    ok             = true,
+                    already_stored = true,
+                    instance_id    = existing.Id,
+                    blob_key       = existing.BlobKey,
+                });
+            }
+        }
 
         // Use raw SQL upserts — safe under concurrent requests from parallel workers.
 
@@ -184,20 +212,39 @@ public static class IngestEndpoints
         StorageService storage,
         ILogger<Program> logger,
         int instanceId,
-        HttpRequest request)
+        HttpRequest request,
+        CancellationToken ct)
     {
-        var instance = await db.Instances.FindAsync(instanceId);
+        var instance = await db.Instances.FindAsync([instanceId], ct);
         if (instance is null)
             return Results.NotFound(new { ok = false, error = "Instance not found" });
 
         if (string.IsNullOrEmpty(instance.BlobKey))
             return Results.BadRequest(new { ok = false, error = "Instance has no blob_key — call /prepare first" });
 
-        await storage.StoreFromStreamAsync(instance.BlobKey, request.Body);
+        StoredBlob stored;
+        try
+        {
+            // Hash is computed over the bytes the server actually writes; the blob is
+            // only committed if it matches the SHA-256 / size declared at /prepare.
+            stored = await storage.StoreFromStreamAsync(
+                instance.BlobKey, request.Body, instance.Sha256, instance.SizeBytes, ct);
+        }
+        catch (BlobIntegrityException ex)
+        {
+            logger.LogWarning("Upload rejected for instance {Id}: {Error}", instanceId, ex.Message);
+            return Results.UnprocessableEntity(new { ok = false, error = ex.Message });
+        }
 
-        logger.LogInformation("Upload: instance {Id} blob written to {Key}", instanceId, instance.BlobKey);
+        instance.Sha256    = stored.Sha256;
+        instance.SizeBytes = stored.Bytes;
+        instance.Status    = "uploaded";
+        await db.SaveChangesAsync(ct);
 
-        return Results.Ok(new { ok = true });
+        logger.LogInformation("Upload: instance {Id} verified ({Bytes} bytes, sha256 {Sha}) → {Key}",
+            instanceId, stored.Bytes, stored.Sha256, instance.BlobKey);
+
+        return Results.Ok(new { ok = true, sha256 = stored.Sha256, size_bytes = stored.Bytes });
     }
 
     // ── Step 3: Confirm ────────────────────────────────────────────────────────
@@ -217,13 +264,22 @@ public static class IngestEndpoints
         if (instance is null)
             return Results.NotFound(new { ok = false, error = "Instance not found" });
 
-        // Verify SHA-256 matches what was declared at prepare time
+        // instance.Sha256 is now the server-computed hash of the stored bytes (set by Upload)
         if (!string.IsNullOrEmpty(body.Sha256) &&
             !string.IsNullOrEmpty(instance.Sha256) &&
             !string.Equals(instance.Sha256, body.Sha256, StringComparison.OrdinalIgnoreCase))
         {
             return Results.BadRequest(new { ok = false, error = "SHA-256 mismatch" });
         }
+
+        // Idempotent: an agent retrying a confirm whose response was lost must not
+        // trigger a second round of routing.
+        if (instance.Status == "stored")
+            return Results.Ok(new { ok = true, routes_queued = 0, already_stored = true });
+
+        if (instance.Status != "uploaded")
+            return Results.Conflict(new { ok = false,
+                error = $"Instance is '{instance.Status}' — upload has not been verified; re-upload before confirming" });
 
         instance.Status = "stored";
         if (!string.IsNullOrEmpty(instance.BlobKey))
@@ -280,7 +336,7 @@ public static class IngestEndpoints
         return Results.Ok(new { ok = true, agent });
     }
 
-    static async Task<IResult> Heartbeat(ArchiveDbContext db, [FromBody] AgentHeartbeat? body)
+    static async Task<IResult> Heartbeat(ArchiveDbContext db, [FromBody] AgentHeartbeat? body, ILogger<Program> logger)
     {
         if (body?.AeTitle is null) return Results.BadRequest("Missing body or ae_title");
         var ae = body.AeTitle.ToUpper();
@@ -294,6 +350,14 @@ public static class IngestEndpoints
 
         agent.LastSeen          = DateTime.UtcNow;
         agent.InstancesReceived += body.InstancesDelta;
+        if (body.StagingBacklog is { } backlog)
+        {
+            agent.StagingBacklog       = backlog;
+            agent.StagingOldestSeconds = body.StagingOldestSeconds ?? 0;
+            if (backlog > 0)
+                logger.LogWarning("Agent [{Ae}] has {Backlog} staged instance(s) not yet stored (oldest {Age}s)",
+                    ae, backlog, agent.StagingOldestSeconds);
+        }
         await db.SaveChangesAsync();
 
         return Results.Ok(new { ok = true });

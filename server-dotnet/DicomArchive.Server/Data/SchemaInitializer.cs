@@ -247,6 +247,10 @@ public static class SchemaInitializer
           END IF;
         END $$;
 
+        -- Non-destructive migration: agent staging backlog (reported via heartbeat)
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS staging_backlog INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS staging_oldest_seconds INTEGER NOT NULL DEFAULT 0;
+
         -- Partial index for pending remote routes (used by polling endpoint)
         CREATE INDEX IF NOT EXISTS idx_remote_routing_log_pending
             ON remote_routing_log(remote_agent_ae) WHERE status IN ('published', 'claimed');

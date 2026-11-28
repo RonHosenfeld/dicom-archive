@@ -161,4 +161,8 @@ public class Agent
     public DateTime? LastSeen { get; set; }
     public long InstancesReceived { get; set; }
     public int? ListenPort { get; set; }
+    /// <summary>Instances staged on the agent but not yet confirmed stored (from heartbeat).</summary>
+    public int StagingBacklog { get; set; }
+    /// <summary>Age in seconds of the oldest un-confirmed staged instance (from heartbeat).</summary>
+    public int StagingOldestSeconds { get; set; }
 }
