@@ -252,6 +252,7 @@ public static class IngestEndpoints
     static async Task<IResult> Confirm(
         ArchiveDbContext db,
         RouterService router,
+        RoutingQueueSignal queueSignal,
         StorageService storage,
         ILogger<Program> logger,
         [FromBody] ConfirmRequest body)
@@ -287,19 +288,32 @@ public static class IngestEndpoints
         await db.SaveChangesAsync();
 
         // ── Trigger routing engine ──
-        var queued = await router.EvaluateAndQueueAsync(
-            instance.Id,
-            instance.Series?.Exam?.Modality ?? "",
-            instance.SendingAe             ?? "",
-            instance.ReceivingAe           ?? "",
-            instance.Series?.BodyPart      ?? "",
-            instance.Series?.Exam?.StudyUid         ?? "",
-            instance.Series?.Exam?.Description      ?? "",
-            instance.Series?.Exam?.ReferringPhysician ?? ""
-        );
+        int queued;
+        try
+        {
+            queued = await router.EvaluateAndQueueAsync(
+                instance.Id,
+                instance.Series?.Exam?.Modality ?? "",
+                instance.SendingAe             ?? "",
+                instance.ReceivingAe           ?? "",
+                instance.Series?.BodyPart      ?? "",
+                instance.Series?.Exam?.StudyUid         ?? "",
+                instance.Series?.Exam?.Description      ?? "",
+                instance.Series?.Exam?.ReferringPhysician ?? ""
+            );
+        }
+        catch (Exception ex)
+        {
+            // Routing must not be silently skipped: roll the instance back to 'uploaded'
+            // so the agent's retry re-runs confirm (and therefore rule evaluation).
+            logger.LogError(ex, "Routing evaluation failed for instance {Id} — confirm will be retried", instance.Id);
+            instance.Status = "uploaded";
+            await db.SaveChangesAsync();
+            return Results.Problem("Routing evaluation failed; retry confirm", statusCode: 503);
+        }
 
         if (queued > 0)
-            _ = Task.Run(() => router.ProcessQueueAsync());
+            queueSignal.Notify();
 
         logger.LogInformation("Confirm: instance {Id} stored, {Routes} route(s) queued",
             instance.Id, queued);
@@ -434,7 +448,7 @@ public static class IngestEndpoints
     static async Task<IResult> ListStudyInstances(ArchiveDbContext db, string studyUid)
     {
         var instances = await db.Instances
-            .Where(i => i.Series.Exam.StudyUid == studyUid)
+            .Where(i => i.Series.Exam.StudyUid == studyUid && i.Status == "stored")
             .Select(i => new
             {
                 instance_uid = i.InstanceUid,
@@ -473,6 +487,23 @@ public static class IngestEndpoints
         entry.CompletedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
 
+        // Instances arrived while the agent was delivering — route the study again
+        // once it is stable (the active-route unique index is free now).
+        if (entry.ResendAfterAck)
+        {
+            db.RemoteRoutingLog.Add(new RemoteRoutingLogEntry
+            {
+                StudyUid       = entry.StudyUid,
+                RuleId         = entry.RuleId,
+                DestinationId  = entry.DestinationId,
+                RemoteAgentAe  = entry.RemoteAgentAe,
+                Status         = "waiting",
+                LastInstanceAt = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
+            logger.LogInformation("Remote route {Id}: late instances arrived during delivery — study re-queued", id);
+        }
+
         logger.LogInformation("Remote route {Id} acknowledged as delivered (study={StudyUid})", id, entry.StudyUid);
         return Results.Ok(new { ok = true });
     }
@@ -501,17 +532,21 @@ public static class IngestEndpoints
     // ── Manual routing (unchanged, no auth required) ───────────────────────────
 
     static async Task<IResult> RouteInstance(
-        RouterService router, string instanceUid, int destId)
+        RouterService router, RoutingQueueSignal queueSignal, string instanceUid, int destId)
     {
-        _ = Task.Run(() => router.RouteInstanceAsync(instanceUid, destId));
+        var (ok, error) = await router.RouteInstanceAsync(instanceUid, destId);
+        if (!ok) return Results.NotFound(new { ok = false, error });
+        queueSignal.Notify();
         return Results.Ok(new { ok = true, message = $"Routing {instanceUid} queued" });
     }
 
     static async Task<IResult> RouteStudy(
-        RouterService router, string studyUid, int destId)
+        RouterService router, RoutingQueueSignal queueSignal, string studyUid, int destId)
     {
-        _ = Task.Run(() => router.RouteStudyAsync(studyUid, destId));
-        return Results.Ok(new { ok = true, message = $"Routing study {studyUid} queued" });
+        var (ok, error, queued) = await router.RouteStudyAsync(studyUid, destId);
+        if (!ok) return Results.NotFound(new { ok = false, error });
+        queueSignal.Notify();
+        return Results.Ok(new { ok = true, queued, message = $"Routing study {studyUid} queued" });
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────────

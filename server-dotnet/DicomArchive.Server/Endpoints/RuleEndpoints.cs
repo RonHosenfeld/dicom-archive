@@ -242,28 +242,32 @@ public static class RuleEndpoints
         return Results.Ok(merged);
     }
 
-    static async Task<IResult> ResendRoute(ArchiveDbContext db, RouterService router, int id)
+    static async Task<IResult> ResendRoute(ArchiveDbContext db, RoutingQueueSignal queueSignal, int id)
     {
         var entry = await db.RoutingLog.FindAsync(id);
         if (entry is null) return Results.NotFound();
-        entry.Status = "queued";
-        entry.Attempts = 0;
-        entry.LastError = null;
+        if (entry.Status == "sending")
+            return Results.Conflict(new { ok = false, error = "Route is currently being sent" });
+        entry.Status        = "queued";
+        entry.Attempts      = 0;
+        entry.LastError     = null;
+        entry.NextAttemptAt = null;
         await db.SaveChangesAsync();
-        _ = Task.Run(() => router.ProcessQueueAsync());
+        queueSignal.Notify();
         return Results.Ok(new { ok = true });
     }
 
-    static async Task<IResult> ResendAllFailed(ArchiveDbContext db, RouterService router)
+    static async Task<IResult> ResendAllFailed(ArchiveDbContext db, RoutingQueueSignal queueSignal)
     {
         var count = await db.RoutingLog
-            .Where(rl => rl.Status == "failed")
+            .Where(rl => rl.Status == "failed" || rl.Status == "dead")
             .ExecuteUpdateAsync(s => s
                 .SetProperty(rl => rl.Status, "queued")
                 .SetProperty(rl => rl.Attempts, 0)
+                .SetProperty(rl => rl.NextAttemptAt, (DateTime?)null)
                 .SetProperty(rl => rl.LastError, (string?)null));
         if (count > 0)
-            _ = Task.Run(() => router.ProcessQueueAsync());
+            queueSignal.Notify();
         return Results.Ok(new { ok = true, count });
     }
 

@@ -4,43 +4,57 @@ using Microsoft.EntityFrameworkCore;
 namespace DicomArchive.Server.Services;
 
 /// <summary>
-/// Background service that processes the routing queue every 30 seconds.
+/// Background service that drives the routing queue.
+///
+/// Each cycle (every 30 s, or immediately when <see cref="RoutingQueueSignal"/> is
+/// notified by an endpoint):
+///   1. re-queue direct routes whose send lease expired (crash recovery)
+///   2. reset stale remote-agent claims
+///   3. publish remote routes for studies that have become stable
+///   4. drain due direct routes in batches
+///
 /// Uses IServiceScopeFactory to create a fresh scope per run — BackgroundService
 /// is Singleton, so it cannot directly inject Scoped services like RouterService.
-/// When a full batch is processed, immediately loops again to drain the queue quickly.
 /// </summary>
 public class QueueProcessorService(
     IServiceScopeFactory scopeFactory,
+    RoutingQueueSignal signal,
     ILogger<QueueProcessorService> logger) : BackgroundService
 {
-    private const int IdleIntervalSeconds = 30;
+    private static readonly TimeSpan IdleInterval = TimeSpan.FromSeconds(30);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        logger.LogInformation("Queue processor started (interval: {Interval}s)", IdleIntervalSeconds);
+        logger.LogInformation("Queue processor started (interval: {Interval}s, wakes on demand)",
+            IdleInterval.TotalSeconds);
 
         while (!stoppingToken.IsCancellationRequested)
         {
-            await Task.Delay(TimeSpan.FromSeconds(IdleIntervalSeconds), stoppingToken);
-
             try
             {
-                // Reset stale claims from crashed agents
-                await ResetStaleClaims(stoppingToken);
+                await signal.WaitAsync(IdleInterval, stoppingToken);
+
+                await using (var scope = scopeFactory.CreateAsyncScope())
+                {
+                    var router = scope.ServiceProvider.GetRequiredService<RouterService>();
+                    await router.ResetExpiredSendLeasesAsync(stoppingToken);
+                    await ResetStaleRemoteClaims(scope.ServiceProvider, stoppingToken);
+                    await router.PromoteStableRemoteRoutesAsync(stoppingToken);
+                }
 
                 int processed;
                 do
                 {
                     await using var scope = scopeFactory.CreateAsyncScope();
                     var router = scope.ServiceProvider.GetRequiredService<RouterService>();
-                    processed = await router.ProcessQueueAsync();
+                    processed = await router.ProcessQueueAsync(stoppingToken);
 
                     if (processed > 0)
                         logger.LogInformation("Queue processor: processed {Count} entries", processed);
 
-                } while (processed >= 100 && !stoppingToken.IsCancellationRequested);
+                } while (processed >= RouterService.BatchSize && !stoppingToken.IsCancellationRequested);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
@@ -53,12 +67,11 @@ public class QueueProcessorService(
         logger.LogInformation("Queue processor stopped");
     }
 
-    private async Task ResetStaleClaims(CancellationToken ct)
+    private async Task ResetStaleRemoteClaims(IServiceProvider services, CancellationToken ct)
     {
         try
         {
-            await using var scope = scopeFactory.CreateAsyncScope();
-            var db = scope.ServiceProvider.GetRequiredService<ArchiveDbContext>();
+            var db = services.GetRequiredService<ArchiveDbContext>();
             var reset = await db.Database.ExecuteSqlRawAsync("""
                 UPDATE remote_routing_log SET status = 'published', claimed_at = NULL
                 WHERE status = 'claimed' AND claimed_at < NOW() - INTERVAL '5 minutes'

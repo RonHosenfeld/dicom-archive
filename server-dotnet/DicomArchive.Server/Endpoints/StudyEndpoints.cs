@@ -125,7 +125,7 @@ public static class StudyEndpoints
             TotalInstances   : await db.Instances.LongCountAsync(),
             TotalBytes       : await db.Instances.SumAsync(i => i.SizeBytes ?? 0),
             RoutesOk         : await db.RoutingLog.LongCountAsync(r => r.Status == "success"),
-            RoutesFailed     : await db.RoutingLog.LongCountAsync(r => r.Status == "failed"),
+            RoutesFailed     : await db.RoutingLog.LongCountAsync(r => r.Status == "failed" || r.Status == "dead"),
             RoutesQueued     : await db.RoutingLog.LongCountAsync(r => r.Status == "queued"),
             RemotePublished  : await db.RemoteRoutingLog.LongCountAsync(r => r.Status == "published"),
             RemoteClaimed    : await db.RemoteRoutingLog.LongCountAsync(r => r.Status == "claimed"),

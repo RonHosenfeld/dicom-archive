@@ -1551,7 +1551,7 @@ async function loadRouteLog(filters = {}) {
   else { empty.classList.add('hidden'); wrap.classList.remove('hidden'); }
 
   // Show/hide resend all failed button
-  const hasF = log.some(r => r.status === 'failed');
+  const hasF = log.some(r => (r.status === 'failed' || r.status === 'dead'));
   const raBtn = document.getElementById('resendAllBtn');
   if (raBtn) raBtn.classList.toggle('hidden', !hasF);
 
@@ -1567,7 +1567,7 @@ async function loadRouteLog(filters = {}) {
     const identifier = isRemote
       ? `<span title="${esc(r.study_uid||'')}">${esc((r.study_uid||'—').slice(-12))}${r.remote_agent_ae ? ' → '+esc(r.remote_agent_ae) : ''}</span>`
       : `<span class="truncate" title="${esc(r.instance_uid||'')}" style="max-width:160px">${esc(r.instance_uid||'—')}</span>`;
-    const resendBtn = (!isRemote && r.status === 'failed') ? `<button class="btn btn-sm btn-amber" onclick="resendRoute(${r.id})">↻</button>` : '';
+    const resendBtn = (!isRemote && (r.status === 'failed' || r.status === 'dead')) ? `<button class="btn btn-sm btn-amber" onclick="resendRoute(${r.id})">↻</button>` : '';
     return `<tr>
       <td class="font-mono">${fmtTime(r.queued_at)}</td>
       <td>${modeBadge}</td>
@@ -1630,7 +1630,7 @@ function closeModal(e) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function statusBadge(s) {
-  const map = { success:'green', delivered:'green', failed:'red', queued:'amber', sending:'blue', published:'purple', claimed:'amber', publishing:'blue' };
+  const map = { success:'green', delivered:'green', failed:'red', dead:'red', waiting:'muted', superseded:'muted', queued:'amber', sending:'blue', published:'purple', claimed:'amber', publishing:'blue' };
   return `<span class="badge badge-${map[s]||'muted'}">${s||'—'}</span>`;
 }
 function fmtTime(iso) {
