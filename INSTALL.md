@@ -1,7 +1,7 @@
 # DICOM Archive — Installation & Operations Guide
 
 **Version:** 1.1  
-**Repository:** https://github.com/erniemcclaw-fob/dicom-archive
+**Repository:** https://github.com/RonHosenfeld/dicom-archive
 
 ---
 
@@ -132,7 +132,7 @@ deployments where each site has its own agent with its own AE title and routing 
 ### Step 1 — Clone the repository
 
 ```bash
-git clone https://github.com/erniemcclaw-fob/dicom-archive.git
+git clone https://github.com/RonHosenfeld/dicom-archive.git
 cd dicom-archive
 ```
 
@@ -1179,4 +1179,4 @@ Check routing log (DB):
 ---
 
 *For questions or issues, refer to the project repository:*  
-*https://github.com/erniemcclaw-fob/dicom-archive*
+*https://github.com/RonHosenfeld/dicom-archive*
