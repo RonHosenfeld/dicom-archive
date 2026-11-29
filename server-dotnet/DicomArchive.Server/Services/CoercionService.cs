@@ -14,29 +14,28 @@ public static class CoercionService
         DicomTag.PatientID,
     ];
 
+    /// <summary>
+    /// Coerces <paramref name="dataset"/> in place. Validation is turned off on it, because a
+    /// prefix can push a value past its VR length (AccessionNumber is SH, 16 chars) and that
+    /// must not fail the send. Callers pass a per-send copy opened from the stored blob, so
+    /// the stored file and other datasets are unaffected.
+    /// </summary>
     public static void Apply(DicomDataset dataset, string action, string prefix)
     {
-        var wasAutoValidate = dataset.AutoValidate;
-        dataset.AutoValidate = false;
-        try
-        {
-            foreach (var tag in CoercedTags)
-            {
-                var value = dataset.GetSingleValueOrDefault(tag, "");
-                var newValue = action switch
-                {
-                    "add"    => value.StartsWith(prefix, StringComparison.Ordinal) ? value : prefix + value,
-                    "remove" => value.StartsWith(prefix, StringComparison.Ordinal) ? value[prefix.Length..] : value,
-                    _        => value,
-                };
+        dataset.NotValidated();
 
-                if (newValue != value)
-                    dataset.AddOrUpdate(tag, newValue);
-            }
-        }
-        finally
+        foreach (var tag in CoercedTags)
         {
-            dataset.AutoValidate = wasAutoValidate;
+            var value = dataset.GetSingleValueOrDefault(tag, "");
+            var newValue = action switch
+            {
+                "add"    => value.StartsWith(prefix, StringComparison.Ordinal) ? value : prefix + value,
+                "remove" => value.StartsWith(prefix, StringComparison.Ordinal) ? value[prefix.Length..] : value,
+                _        => value,
+            };
+
+            if (newValue != value)
+                dataset.AddOrUpdate(tag, newValue);
         }
     }
 }
