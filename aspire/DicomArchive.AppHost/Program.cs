@@ -20,7 +20,7 @@ var seq = builder.AddSeq("seq")
     .ExcludeFromManifest();                 // ephemeral — no volume, resets each run
 
 // ── .NET Server ───────────────────────────────────────────────────────────────
-var server = builder.AddProject<Projects.DicomArchive_Server>("dicom-server")
+var server = builder.AddDotnetProject("dicom-server", "../../server-dotnet/DicomArchive.Server/DicomArchive.Server.csproj")
     .WithReference(postgres)
     .WaitFor(postgres)
     .WithReference(blobs)

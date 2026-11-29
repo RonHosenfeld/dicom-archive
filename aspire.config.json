@@ -1,0 +1,5 @@
+{
+  "appHost": {
+    "path": "aspire/DicomArchive.AppHost/DicomArchive.AppHost.csproj"
+  }
+}
