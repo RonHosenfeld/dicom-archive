@@ -12,5 +12,5 @@ __pycache__/
 *.suo
 .DS_Store
 .venv/
-.venv.lock/
+.venv-setup.lock
 agent.log
