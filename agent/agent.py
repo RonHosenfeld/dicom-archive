@@ -28,7 +28,9 @@ from pathlib import Path
 from datetime import datetime
 
 from dotenv import load_dotenv
-load_dotenv()
+# AGENT_ENV_FILE lets a Windows Service point at its config outside the install
+# folder; otherwise .env is found next to / above the working directory.
+load_dotenv(os.getenv("AGENT_ENV_FILE") or None)
 
 import urllib.request
 import urllib.error
@@ -58,13 +60,21 @@ if SEQ_URL:
     logger = logging.getLogger("dicom-agent")
     logger.info("Seq logging enabled at %s", SEQ_URL)
 else:
+    # LOG_PATH (set by the Windows Service install): daily rolling files kept 30 days.
+    # Otherwise: stdout + ./agent.log, as before.
+    _log_dir = os.getenv("LOG_PATH", "").strip()
+    if _log_dir:
+        from logging.handlers import TimedRotatingFileHandler
+        Path(_log_dir).mkdir(parents=True, exist_ok=True)
+        _handlers = [TimedRotatingFileHandler(
+            Path(_log_dir) / f"agent-{os.getenv('AE_TITLE', 'ARCHIVE_SCP')}.log",
+            when="midnight", backupCount=30, encoding="utf-8")]
+    else:
+        _handlers = [logging.StreamHandler(sys.stdout), logging.FileHandler("agent.log")]
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            logging.FileHandler("agent.log"),
-        ]
+        handlers=_handlers,
     )
     logger = logging.getLogger("dicom-agent")
 
@@ -431,4 +441,9 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    try:
+        run()
+    except KeyboardInterrupt:
+        # Ctrl+C, or the Windows Service wrapper stopping us. Staged files are
+        # already fsync'd and are picked up again on the next start.
+        logger.info("Shutting down")

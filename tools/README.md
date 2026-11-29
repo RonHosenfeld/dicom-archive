@@ -88,13 +88,6 @@ AE_TITLE=MY_TEST_PACS LISTEN_PORT=11117 python test-pacs/test_pacs.py
 | `AE_TITLE` | `TEST_PACS` | AE title this SCP presents |
 | `LISTEN_PORT` | `104` | Port to listen on |
 
-### Docker
-
-```bash
-docker build -t test-pacs tools/test-pacs
-docker run --rm -p 11117:104 -e AE_TITLE=MY_TEST_PACS test-pacs
-```
-
 ### Example log output
 
 ```

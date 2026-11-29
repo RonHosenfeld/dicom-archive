@@ -1,6 +1,6 @@
 # DICOM Archive — Installation & Operations Guide
 
-**Version:** 1.1  
+**Version:** 2.0 (Windows Services)  
 **Repository:** https://github.com/RonHosenfeld/dicom-archive
 
 ---
@@ -84,35 +84,54 @@ deployments where each site has its own agent with its own AE title and routing 
                                                 └───────────────────────────┘
 ```
 
-**Three containers run via Docker Compose:**
 
-| Container | Purpose | Port |
-|-----------|---------|------|
-| `agent` | DICOM SCP — receives images from modalities | 11112 |
-| `server` | Web UI, REST API, agent registry, routing engine | 8080 |
-| `postgres` | Metadata and configuration database | 5432 (internal) |
+**Two Windows Services, plus your PostgreSQL:**
+
+| Service | Purpose | Port |
+|---------|---------|------|
+| `DicomArchiveAgent` | DICOM SCP: receives images from modalities | 11112 |
+| `DicomArchiveServer` | Web UI, REST API, agent registry, routing engine | 8080 (HL7: 2575) |
+| PostgreSQL (yours) | Metadata and configuration database | 5432 |
+
+The server and the agent can share one machine, or agents can run on other Windows
+machines (one per site, or several per machine). Agents never talk to Postgres; they
+only talk to the server over HTTP.
 
 ---
 
 ## 3. Prerequisites
 
-### Required on the host machine
+### Server machine
 
 | Software | Version | Notes |
 |----------|---------|-------|
-| Docker | 24+ | https://docs.docker.com/get-docker/ |
-| Docker Compose | v2 (built into Docker) | Run `docker compose version` to check |
-| Git | Any | To clone the repository |
+| Windows Server | 2019 or later | Windows 10/11 also works for labs |
+| PostgreSQL | 14+ | Local or on another host. https://www.postgresql.org/download/windows/ |
 
-> **Windows users:** Use Docker Desktop for Windows with WSL2 backend.  
-> **macOS users:** Docker Desktop for Mac works as-is.  
-> **Linux users:** Install Docker Engine + the Compose plugin.
+The server is shipped self-contained; .NET does **not** need to be installed.
+
+### Agent machines (including the server machine if it runs an agent)
+
+| Software | Version | Notes |
+|----------|---------|-------|
+| Python | 3.11+ | https://www.python.org/downloads/windows/: tick **Install for all users** and **Add python.exe to PATH** |
+
+> A per-user Python install (under `C:\Users\...`) can't be read by the service
+> account. The installer detects this and stops.
+> The first install downloads the agent's packages from pypi.org, so the machine needs
+> internet access at install time and when an update changes `requirements.txt`.
+
+### Build machine (yours)
+
+macOS or Linux with the .NET 10 SDK and `git`, to produce release zips. See
+[Section 16](#16-updating).
 
 ### Network requirements
 
-- Port **11112** must be reachable from your modality/PACS network
-- Port **8080** must be reachable from browsers that will use the web UI
-- The archive host needs outbound internet access only if using cloud storage (S3/Azure)
+- Port **11112** (each agent's `LISTEN_PORT`) must be reachable from your modality/PACS network
+- Port **8080** must be reachable from browsers and from agents on other machines
+- Port **2575** only if the HL7 order interface is enabled
+- The installer adds Windows Firewall rules for 8080 and each agent port (group *DICOM Archive*)
 
 ### Minimum hardware
 
@@ -129,117 +148,119 @@ deployments where each site has its own agent with its own AE title and routing 
 
 ## 4. Installation
 
-### Step 1 — Clone the repository
+### Step 1 — Build a release zip (on your build machine)
 
 ```bash
 git clone https://github.com/RonHosenfeld/dicom-archive.git
 cd dicom-archive
+deploy/windows/build-release.sh
 ```
 
-### Step 2 — Create the agent configuration file
+This produces `dist/dicom-archive-<date>-<commit>.zip`.
 
-```bash
-cp agent/.env.example agent/.env
+### Step 2 — Create the database (server machine)
+
+In `psql` or pgAdmin, as the `postgres` superuser:
+
+```sql
+CREATE ROLE dicom LOGIN PASSWORD 'a-long-random-password';
+CREATE DATABASE dicom_archive OWNER dicom;
 ```
 
-Open `agent/.env` in a text editor. The defaults work for a basic local installation —
-you only **must** change things if you're using cloud storage or running multiple agents.
-See [Section 5](#5-configuration).
+The server creates and upgrades its tables on every start; there are no migration steps.
 
-### Step 3 — Create the data directories
+### Step 3 — Copy and extract the release
 
-```bash
-mkdir -p data/received data/staging data/quarantine
-# The .NET server runs as a non-root user (uid/gid 1654) and must be able to write the archive
-sudo chown 1654:1654 data/received
+Copy the zip to the Windows machine. Right-click it, choose **Properties**, tick
+**Unblock** (otherwise Windows blocks the scripts), then extract it, e.g. to
+`C:\Install\dicom-archive-<version>`.
+
+### Step 4 — Run the installer
+
+Open **PowerShell as Administrator**:
+
+```powershell
+cd C:\Install\dicom-archive-<version>\scripts
+Set-ExecutionPolicy -Scope Process Bypass
+
+# Server and agent on this machine (prompts for the Postgres password)
+.\Install-DicomArchive.ps1 -Role Both
 ```
 
-These are mounted into the containers as volumes:
+Other layouts:
 
-| Directory | Purpose |
-|-----------|---------|
-| `data/received/` | Stored DICOM files (the archive itself) |
-| `data/staging/` | Agent's durable queue: images received but not yet confirmed stored. Must be persistent. |
-| `data/quarantine/` | Files that failed validation (for manual review) |
+```powershell
+# Server only
+.\Install-DicomArchive.ps1 -Role Server
 
-**Using a NAS for the archive:** mount the share on the host (NFS or SMB) and set
-`ARCHIVE_STORAGE_PATH` to the mount point, e.g. in a `.env` file next to
-`docker-compose.yml`:
+# Archive on another drive or a NAS share
+.\Install-DicomArchive.ps1 -Role Both -StoragePath D:\DicomArchive
+.\Install-DicomArchive.ps1 -Role Both -StoragePath \\nas01\dicom -ServiceAccount CORP\svc-dicom -ServiceAccountPassword (Read-Host -AsSecureString)
 
-```env
-ARCHIVE_STORAGE_PATH=/mnt/nas/dicom-archive
+# Postgres elsewhere / non-default names
+.\Install-DicomArchive.ps1 -Role Server -DbHost db01 -DbPort 5432 -DbName dicom_archive -DbUser dicom
 ```
 
-The share must be writable by uid/gid 1654 (or set `ARCHIVE_UID` / `ARCHIVE_GID` to an
-account that can write it — for NFS with `root_squash`, use the share owner's ids).
-The server's health check (`/healthz`) writes a probe file to the archive; until it
-succeeds the server reports *unhealthy*, the agent is not started, and the server log
-says `Archive storage is NOT writable`.
+The installer:
+1. Copies the code to `C:\Program Files\DicomArchive`.
+2. Creates the config files under `C:\ProgramData\DicomArchive`, and generates the agent API key.
+3. Registers the Windows Services (automatic start, restart on failure), each running as
+   its own low-privilege virtual account.
+4. Restricts the config folder to Administrators and the service accounts, because it holds passwords.
+5. Opens the firewall ports, starts everything and checks `/healthz`.
 
-### Step 4 — (Optional) Change the database password
+At the end it prints the web UI address and the **agent API key**. You need that key for
+agents on other machines.
 
-The default database password is `changeme`. For a lab or production environment set
-`POSTGRES_PASSWORD` in a `.env` file next to `docker-compose.yml` (it is used by both the
-`postgres` and `server` services, so there is only one place to change it):
-
-```env
-POSTGRES_PASSWORD=a-long-random-password
-AGENT_API_KEY=another-long-random-secret
-```
-
-Only the server talks to Postgres; agents have no database access.
+**Archive on a network share:** a virtual service account reaches the network as the
+computer account (`DOMAIN\<COMPUTERNAME>$`). Either grant that account Modify on the
+share and folder, or install with `-ServiceAccount` (a domain account with the
+"Log on as a service" right, or a gMSA ending in `$` with no password). The server's
+health check (`/healthz`) writes a probe file to the archive. Until that succeeds,
+the server reports *unhealthy* and its log says `Archive storage is NOT writable`.
 
 ---
 
 ## 5. Configuration
 
-All agent configuration lives in `agent/.env`.
+Configuration files are created once by the installer and **never overwritten by
+updates**. Restart the service after editing one.
+
+| Component | File | Restart |
+|---|---|---|
+| Server | `C:\ProgramData\DicomArchive\server\server.settings.json` | `Restart-Service DicomArchiveServer` |
+| Agent | `C:\ProgramData\DicomArchive\agents\<instance>\agent.env` | `Restart-Service DicomArchiveAgent` (or `DicomArchiveAgent-<instance>`) |
+
+`server.settings.json` is commented JSON. Write each backslash in a path twice
+(`"D:\\DicomArchive"`). All server settings named in this guide (`HL7_ENABLED`,
+`ROUTING_MAX_ATTEMPTS`, ...) go in that file as `"NAME": "value"`. Environment variables
+with the same name override the file.
 
 ### Storage backend
 
-The system supports three storage backends. Set `STORAGE_BACKEND` to one of:
+#### Local filesystem or network share (default)
 
-#### Local filesystem (default — good for lab use)
-
-```env
-STORAGE_BACKEND=local
-LOCAL_STORAGE_PATH=./received
+```json
+"STORAGE_BACKEND": "local",
+"LOCAL_STORAGE_PATH": "C:\\ProgramData\\DicomArchive\\received",
 ```
 
-Files are stored on the host under `data/received/` in a hierarchy:
+Files are stored in a hierarchy:
 ```
-data/received/
-  20260309/                          ← study date
-    1.2.840.10008.5.1.4.1.1.1.2/    ← study UID
-      1.2.840.10008.5.1.4.1.1.1.2.1/ ← series UID
+received\
+  20260309\                          ← study date
+    1.2.840.10008.5.1.4.1.1.1.2\    ← study UID
+      1.2.840.10008.5.1.4.1.1.1.2.1\ ← series UID
         1.2.3.4.5.dcm                 ← instance UID
 ```
 
-#### AWS S3
+#### Azure Blob Storage / AWS S3
 
-```env
-STORAGE_BACKEND=s3
-AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
-AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-AWS_REGION=us-east-1
-S3_BUCKET=your-dicom-archive-bucket
-```
-
-Create the S3 bucket before starting. Enable versioning for extra protection.
-
-#### Azure Blob Storage
-
-```env
-STORAGE_BACKEND=azure
-AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=...
-AZURE_CONTAINER=dicom-archive
-```
-
-The container will be created automatically if it doesn't exist.
+See [Section 12](#12-cloud-storage-s3--azure).
 
 ---
 
-### DICOM agent settings
+### DICOM agent settings (`agent.env`)
 
 ```env
 # The AE title this agent presents to the network.
@@ -248,19 +269,18 @@ The container will be created automatically if it doesn't exist.
 # Each agent in a multi-site deployment should have a distinct AE title.
 AE_TITLE=ARCHIVE_SCP
 
-# Port to listen for incoming DICOM associations.
-# Standard DICOM port is 104, but ports above 1024 don't require root on Linux.
+# Port to listen for incoming DICOM associations (104 is the standard DICOM port).
+# If you change it, also update the firewall rule.
 LISTEN_PORT=11112
 LISTEN_HOST=0.0.0.0
 
-# URL of the server container.
-# Required for auto-routing, agent registration, and heartbeats.
-# Leave as-is for Docker Compose — containers communicate by service name.
-# Remove or leave blank to run in file-only mode (no routing, no registration).
-ROUTER_URL=http://server:8080
+# URL of the server, and the shared secret from server.settings.json.
+SERVER_URL=http://localhost:8080
+AGENT_API_KEY=<same as the server>
 
-# Quarantine folder for files that fail validation
-QUARANTINE_PATH=./quarantine
+# Durable queue and quarantine (forward slashes)
+STAGING_PATH=C:/ProgramData/DicomArchive/agents/default/staging
+QUARANTINE_PATH=C:/ProgramData/DicomArchive/agents/default/quarantine
 
 # Max file size accepted (bytes) — 0 = unlimited
 MAX_FILE_BYTES=0
@@ -347,17 +367,17 @@ through an agent — can be indexed **without copying them**. The server reads o
 file's DICOM header; the files stay where they are and are served, viewed and routed
 from that location. Imports never trigger routing rules.
 
-1. Make the tree visible to the server read-only, under a directory listed in
-   `IMPORT_ALLOWED_ROOTS` (Compose default: `/import`). In `docker-compose.yml`:
-   ```yaml
-   volumes:
-     - /mnt/nas/old-pacs:/import/old-pacs:ro
+1. Make the tree readable by the server and allow its location in `server.settings.json`
+   (comma-separated):
+   ```json
+   "IMPORT_ALLOWED_ROOTS": "\\\\nas01\\old-pacs,E:\\Export",
    ```
-   The server user (uid 1654) needs read access to the files.
+   The server's service account needs read access to the files (see the network share
+   note in [Section 4](#4-installation)). Restart the server.
 2. Register it as a storage volume:
-   ```bash
-   curl -X POST http://localhost:8080/api/storage-volumes -H 'Content-Type: application/json' \
-        -d '{"name":"OLD_PACS","root_path":"/import/old-pacs","description":"2012-2023 PACS export"}'
+   ```powershell
+   Invoke-RestMethod -Method Post http://localhost:8080/api/storage-volumes -ContentType 'application/json' `
+     -Body '{"name":"OLD_PACS","root_path":"\\\\nas01\\old-pacs","description":"2012-2023 PACS export"}'
    ```
 3. Start an import job. `default_issuer` is the patient-ID issuer for files that do not
    carry `(0010,0021)` — use the same value the live agent for that site uses
@@ -393,36 +413,32 @@ hundreds to a few thousand files/s depending on latency and `workers` — on the
 
 ## 6. Starting the System
 
-### Start all services
-
-```bash
-docker compose up -d
-```
-
-Docker will:
-1. Build the agent and server images (first run takes 2–3 minutes)
-2. Start Postgres and wait for it to be healthy
-3. Start the server, then the agent
-4. The agent registers itself with the server automatically on startup
+The installer starts everything, and the services start automatically at boot.
 
 ### Check that everything is running
 
-```bash
-docker compose ps
+```powershell
+Get-Service DicomArchive*
 ```
 
-Expected output:
+Expected:
 ```
-NAME                      STATUS          PORTS
-dicom-archive-agent-1     Up              0.0.0.0:11112->11112/tcp
-dicom-archive-server-1    Up              0.0.0.0:8080->8080/tcp
-dicom-archive-postgres-1  Up (healthy)    0.0.0.0:5432->5432/tcp
+Status   Name               DisplayName
+------   ----               -----------
+Running  DicomArchiveAgent  DICOM Archive Agent (default)
+Running  DicomArchiveServer DICOM Archive Server
+```
+
+Server readiness (database reachable and storage writable):
+
+```powershell
+Invoke-WebRequest http://localhost:8080/healthz -UseBasicParsing   # StatusCode 200
 ```
 
 ### Confirm the agent registered
 
-```bash
-docker compose logs agent | grep -i "registered"
+```powershell
+Select-String -Path C:\ProgramData\DicomArchive\agents\default\logs\agent-*.log -Pattern registered
 ```
 
 Expected:
@@ -432,25 +448,32 @@ Expected:
 
 ### View logs
 
-```bash
-# All services
-docker compose logs -f
+| Log | Location |
+|---|---|
+| Server | `C:\ProgramData\DicomArchive\server\logs\DicomArchive.Server-<date>.log` (daily, 30 kept) |
+| Agent | `C:\ProgramData\DicomArchive\agents\<instance>\logs\agent-<AE>.log` (daily, 30 kept) |
+| Agent startup errors / crashes | `C:\ProgramData\DicomArchive\agents\<instance>\logs\DicomArchiveAgent*.err.log`, `*.wrapper.log` |
 
-# Just the agent (shows each received image)
-docker compose logs -f agent
+```powershell
+# Follow the agent log (shows each received image)
+Get-Content C:\ProgramData\DicomArchive\agents\default\logs\agent-ARCHIVE_SCP.log -Tail 50 -Wait
 
-# Just the server
-docker compose logs -f server
+# Follow the server log
+Get-ChildItem C:\ProgramData\DicomArchive\server\logs | Sort-Object LastWriteTime | Select-Object -Last 1 |
+  Get-Content -Tail 50 -Wait
 ```
 
-### Stop the system
+Service start/stop/crash events also appear in **Event Viewer → Windows Logs → System**
+(source *Service Control Manager*).
 
-```bash
-docker compose down
+### Stop / start the system
+
+```powershell
+Stop-Service DicomArchiveAgent*, DicomArchiveServer
+Start-Service DicomArchiveServer, DicomArchiveAgent*
 ```
 
-> Data is preserved in the `data/` directory and the `pgdata` Docker volume.
-> Use `docker compose down -v` only if you want to wipe the database.
+> Images, config and the database are not affected by stopping services.
 
 ---
 
@@ -469,8 +492,8 @@ that's normal. Follow these steps in order.
 2. You should see your agent listed with a 🟢 **Online** status dot
 3. The table shows the agent's AE title, hostname, storage backend, and last heartbeat time
 
-> If the agent shows as **Offline** or doesn't appear at all, check that `ROUTER_URL`
-> is set correctly in `agent/.env` and that the server container is running.
+> If the agent shows as **Offline** or doesn't appear at all, check `SERVER_URL` and
+> `AGENT_API_KEY` in the agent's `agent.env` and that `DicomArchiveServer` is running.
 
 > **Orphan warnings:** If any routing rules reference an AE title that has not
 > registered, a yellow warning banner will appear on this page identifying them.
@@ -579,13 +602,11 @@ a "DICOM node", "AE", or "store destination") with these settings:
 
 | Setting | Value |
 |---------|-------|
-| AE Title | `ARCHIVE_SCP` (or whatever you set in `agent/.env`) |
-| Host / IP | IP address of the machine running Docker |
+| AE Title | `ARCHIVE_SCP` (or whatever `AE_TITLE` is in the agent's `agent.env`) |
+| Host / IP | IP address of the Windows machine running the agent |
 | Port | `11112` |
 
-> **Finding your host IP:**
-> - Linux/macOS: run `ip addr` or `ifconfig`
-> - Windows: run `ipconfig`
+> **Finding the host IP:** run `ipconfig` on the agent machine.
 > Use the LAN IP (typically 192.168.x.x or 10.x.x.x), not localhost.
 
 ### Test from the modality
@@ -694,6 +715,14 @@ is acknowledged. ACK codes: `AA` processed (also for duplicates and message type
 are not handled, e.g. ADT — so an interface engine never stalls), `AE` the message cannot
 be used (reason in MSA-3 / ERR), `AR` the archive could not process it — resend.
 
+All settings below go in `server.settings.json` as `"NAME": "value"`. Restart
+`DicomArchiveServer` after changing them, and open the MLLP port in the firewall:
+
+```powershell
+New-NetFirewallRule -DisplayName 'DICOM Archive - Server HL7 MLLP (TCP 2575)' -Group 'DICOM Archive' `
+  -Direction Inbound -Protocol TCP -LocalPort 2575 -Action Allow
+```
+
 **Setup**
 
 1. Enable the interface and restrict who may send:
@@ -755,23 +784,32 @@ has its own AE title, which becomes its unique identity in the system.
 
 ### Setting up a second agent
 
-1. On the second site's machine, clone the repository and create `agent/.env`
-2. Set a **distinct** AE title:
-   ```env
-   AE_TITLE=ARCHIVE_SITE_B
+**On another machine** (install Python first; see [Section 3](#3-prerequisites)):
+
+1. Copy and extract the **same release** that the server runs.
+2. In an elevated PowerShell, from its `scripts` folder:
+   ```powershell
+   .\Install-DicomArchive.ps1 -Role Agent -ServerUrl http://<server-host>:8080 `
+       -AgentApiKey <AGENT_API_KEY from the server's server.settings.json> -AeTitle ARCHIVE_SITE_B
    ```
-3. Point the agent at the shared server and give it the shared API key and this
-   site's patient-ID issuer (agents never connect to Postgres directly):
+3. Set this site's patient-ID issuer in
+   `C:\ProgramData\DicomArchive\agents\default\agent.env`, then
+   `Restart-Service DicomArchiveAgent`:
    ```env
-   SERVER_URL=http://<shared-server-ip>:8080
-   AGENT_API_KEY=<same value as on the server>
    DEFAULT_PATIENT_ID_ISSUER=SITE_B
    ```
-4. Start only the agent container (not its own Postgres or server):
-   ```bash
-   docker compose up -d agent
-   ```
-5. The agent registers automatically. Open the web UI → **Agents** to confirm it appears
+
+**On the same machine** as an existing agent, give the new one its own instance name,
+AE title and port:
+
+```powershell
+.\Install-DicomArchive.ps1 -Role Agent -InstanceName siteb -AeTitle ARCHIVE_SITE_B -ListenPort 11113 -AgentApiKey <key>
+```
+
+It runs as service `DicomArchiveAgent-siteb` with its own config, queue and logs under
+`C:\ProgramData\DicomArchive\agents\siteb\`.
+
+The agent registers automatically. Open the web UI → **Agents** to confirm it appears.
 
 ### Writing per-agent routing rules
 
@@ -805,117 +843,107 @@ by that agent.
 
 ### End-to-end test checklist
 
-- [ ] `docker compose ps` shows all three containers as **Up**
+- [ ] `Get-Service DicomArchive*` shows every service **Running**
+- [ ] `http://localhost:8080/healthz` returns 200
 - [ ] Web UI loads at `http://<host>:8080`
 - [ ] **Agents** page shows your agent with 🟢 Online status
 - [ ] C-ECHO from the web UI to a destination returns success
 - [ ] Send a test DICOM file from a modality or `storescu`
-- [ ] Agent log shows `✓ Stored <blob-key>`
+- [ ] Agent log shows `✓ Uploaded and confirmed`
 - [ ] Study appears in the **Studies** page of the web UI
 - [ ] If auto-routing is configured: Route Log shows a `success` entry
 
 ### Check the agent registered
 
-```bash
-docker compose logs agent | grep -i "register"
-```
-
-Expected:
-```
-[INFO] dicom-agent — Registered with server as [ARCHIVE_SCP]
+```powershell
+Select-String -Path C:\ProgramData\DicomArchive\agents\*\logs\agent-*.log -Pattern register
 ```
 
 ### Check the agent received an image
 
-```bash
-docker compose logs agent | grep "✓ Uploaded and confirmed"
-```
-
-Expected:
-```
-[INFO] dicom-agent — ✓ Stored 20260309/1.2.3.../1.2.3.4.dcm
+```powershell
+Select-String -Path C:\ProgramData\DicomArchive\agents\*\logs\agent-*.log -Pattern 'Uploaded and confirmed' |
+  Select-Object -Last 5
 ```
 
 ### Check the database directly (optional)
 
-```bash
-# List recent studies
-docker compose exec postgres psql -U dicom -d dicom_archive -c \
-  "SELECT p.patient_id, e.study_date, e.modality, COUNT(i.id) AS images
-   FROM patients p
-   JOIN exams e ON e.patient_id = p.id
-   JOIN series s ON s.exam_id = e.id
-   JOIN instances i ON i.series_id = s.id
-   GROUP BY p.patient_id, e.study_date, e.modality
-   ORDER BY e.study_date DESC LIMIT 10;"
+`psql` is in PostgreSQL's `bin` folder, e.g. `C:\Program Files\PostgreSQL\16\bin`.
 
-# List registered agents
-docker compose exec postgres psql -U dicom -d dicom_archive -c \
-  "SELECT ae_title, host, instances_received, last_seen FROM agents;"
+```powershell
+psql -U dicom -d dicom_archive
+```
 
-# Check routing log
-docker compose exec postgres psql -U dicom -d dicom_archive -c \
-  "SELECT rl.status, d.name AS destination, rl.attempts, rl.last_error
-   FROM routing_log rl
-   JOIN ae_destinations d ON d.id = rl.destination_id
-   ORDER BY rl.queued_at DESC LIMIT 10;"
+```sql
+-- List recent studies
+SELECT p.patient_id, e.study_date, e.modality, COUNT(i.id) AS images
+FROM patients p
+JOIN exams e ON e.patient_id = p.id
+JOIN series s ON s.exam_id = e.id
+JOIN instances i ON i.series_id = s.id
+GROUP BY p.patient_id, e.study_date, e.modality
+ORDER BY e.study_date DESC LIMIT 10;
+
+-- List registered agents
+SELECT ae_title, host, instances_received, last_seen FROM agents;
+
+-- Check routing log
+SELECT rl.status, d.name AS destination, rl.attempts, rl.last_error
+FROM routing_log rl
+JOIN ae_destinations d ON d.id = rl.destination_id
+ORDER BY rl.queued_at DESC LIMIT 10;
 ```
 
 ---
 
 ## 12. Cloud Storage (S3 / Azure)
 
-### AWS S3 setup
-
-1. Create an S3 bucket in the AWS Console (or CLI)
-2. Create an IAM user with `s3:PutObject`, `s3:GetObject`, `s3:HeadObject` on the bucket
-3. Generate an access key for that user
-4. Edit `agent/.env`:
-
-```env
-STORAGE_BACKEND=s3
-AWS_ACCESS_KEY_ID=<your-key-id>
-AWS_SECRET_ACCESS_KEY=<your-secret>
-AWS_REGION=us-east-1
-S3_BUCKET=your-bucket-name
-```
-
-5. Set the same variables in `docker-compose.yml` under the `server` service —
-   the server needs blob access for retrieval and routing
+Only the server holds storage credentials; agents upload through the server. Cloud
+settings go in `server.settings.json`.
 
 ### Azure Blob Storage setup
 
 1. Create a Storage Account in the Azure Portal
 2. Note the connection string from **Access keys** (under Security + Networking)
-3. Edit `agent/.env`:
+3. Edit `server.settings.json`:
 
-```env
-STORAGE_BACKEND=azure
-AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=...
-AZURE_CONTAINER=dicom-archive
+```json
+"STORAGE_BACKEND": "azure",
+"AZURE_STORAGE_CONNECTION_STRING": "DefaultEndpointsProtocol=https;AccountName=...",
+"AZURE_CONTAINER": "dicom-archive",
 ```
 
-4. Set the same variables in `docker-compose.yml` under the `server` service
+4. `Restart-Service DicomArchiveServer`
 
 > **Tip:** For Azure, consider setting a lifecycle policy on the container to move
 > blobs to Cool or Archive tier after 90 days to reduce storage costs.
+
+### AWS S3
+
+The .NET server's S3 backend is not implemented yet (`S3_BUCKET`, `AWS_REGION` are
+reserved). Use local/network storage or Azure.
 
 ---
 
 ## 13. Troubleshooting
 
-### Agent won't start
+### A service won't start
 
-**Symptom:** `docker compose ps` shows agent as `Exited`
-
-```bash
-docker compose logs agent
+```powershell
+Get-Service DicomArchive*
+Get-EventLog -LogName System -Source 'Service Control Manager' -Newest 20 | Where-Object Message -like '*DICOM*'
 ```
 
+**Server:** read the newest file in `C:\ProgramData\DicomArchive\server\logs\`. Common causes:
+- Postgres unreachable or wrong password → check `ConnectionStrings` in `server.settings.json`
+- Invalid JSON in `server.settings.json` (a single `\` in a path must be `\\`)
+- Port 8080 in use → change `Urls` in `server.settings.json` and the firewall rule
+
+**Agent:** read `agent-*.log` and `DicomArchiveAgent*.err.log` in the instance's `logs` folder.
 Common causes:
-- Port 11112 already in use → change `LISTEN_PORT` in `agent/.env` and update
-  the port mapping in `docker-compose.yml`
-- Postgres not yet healthy → wait 10–15 seconds and retry
+- Port 11112 already in use (`Get-NetTCPConnection -LocalPort 11112`) → change `LISTEN_PORT`
+  in `agent.env` and add a firewall rule for the new port
+- Python environment missing (e.g. after a failed update) → re-run `Update-DicomArchive.ps1`
 
 ---
 
@@ -923,14 +951,14 @@ Common causes:
 
 **Symptom:** Agent starts but doesn't show up in the web UI
 
-```bash
-docker compose logs agent | grep -i "register\|router\|warn"
+```powershell
+Select-String -Path C:\ProgramData\DicomArchive\agents\*\logs\agent-*.log -Pattern 'register|server|warn'
 ```
 
 Common causes:
-- `ROUTER_URL` not set or incorrect in `agent/.env`
-- Server container not yet started when agent started → `docker compose restart agent`
-- Network issue between agent and server containers
+- `SERVER_URL` wrong in `agent.env`, or `AGENT_API_KEY` doesn't match the server's
+- The agent machine can't reach the server: `Test-NetConnection <server-host> -Port 8080`
+- Server not running → `Start-Service DicomArchiveServer`, then `Restart-Service DicomArchiveAgent`
 
 ---
 
@@ -940,27 +968,24 @@ Common causes:
 
 Checklist:
 1. Confirm the archive IP and port are correct on the modality
-2. Run `docker compose ps` — is the agent running?
-3. Check firewall: `telnet <archive-host> 11112` should connect
-4. Check the AE title configured on the modality matches `AE_TITLE` in `agent/.env`
-5. Check agent logs: `docker compose logs agent`
+2. `Get-Service DicomArchiveAgent*` — is the agent running?
+3. Check the firewall from another machine: `Test-NetConnection <archive-host> -Port 11112`
+4. Check the AE title configured on the modality matches `AE_TITLE` in `agent.env`
+5. Check the agent log
 
 ---
 
 ### Images received but not appearing in the web UI
 
-**Symptom:** Agent log shows `✓ Stored` but Studies page is empty
+**Symptom:** Agent log shows images received but Studies page is empty
 
-```bash
-docker compose logs server
-```
-
-- If server shows a DB connection error, Postgres may have restarted →
-  `docker compose restart server`
-- Check the `ConnectionStrings__dicom-archive` value / `POSTGRES_PASSWORD` in `docker-compose.yml`
-- `docker compose ps` shows the server *unhealthy* → `docker compose logs server | grep -i writable`
-  (archive storage permissions; see Step 3)
-- Images waiting on the agent: `ls data/staging | wc -l` — they are retried automatically
+- Server log shows a DB connection error → check Postgres is running, then
+  `Restart-Service DicomArchiveServer`
+- `/healthz` not 200 → search the server log for `writable` (archive storage permissions;
+  see [Step 4](#step-4--run-the-installer))
+- Images waiting on the agent:
+  `(Get-ChildItem C:\ProgramData\DicomArchive\agents\default\staging -Filter *.dcm).Count`
+  — they are retried automatically
 
 ---
 
@@ -969,12 +994,12 @@ docker compose logs server
 **Symptom:** Images arrive but Route Log shows no activity
 
 Checklist:
-1. **Agents page** — is the agent shown as Online? If not, `ROUTER_URL` is missing or wrong
+1. **Agents page** — is the agent shown as Online? If not, see above
 2. **Rules page** — does the rule have **Auto-route on receipt** toggled ON?
 3. **Rules page** — does the rule's Receiving Agent match the agent's AE title?
 4. Check for orphan warnings on the Agents page — a rule referencing an unregistered
    AE title will never match
-5. Check server logs: `docker compose logs server | grep -i "route\|rule"`
+5. Search the server log for `route` / `rule`
 
 ---
 
@@ -1007,17 +1032,17 @@ Resolution options:
 
 ### Files in quarantine
 
-Images land in `data/quarantine/` when they fail validation. Common reasons:
+Images land in the agent's `quarantine` folder
+(`C:\ProgramData\DicomArchive\agents\<instance>\quarantine`) when they fail validation.
+Common reasons:
 - Missing required DICOM tags (SOPInstanceUID, StudyInstanceUID, or SeriesInstanceUID)
-- No pixel data in the file
+- No pixel data in an image object
 - File exceeded `MAX_FILE_BYTES` limit
 
-```bash
-# List quarantined files
-ls data/quarantine/
-
+```powershell
+Get-ChildItem C:\ProgramData\DicomArchive\agents\default\quarantine
 # Examine DICOM tags (requires dcmtk)
-dcmdump data/quarantine/some-file.dcm | head -50
+dcmdump C:\ProgramData\DicomArchive\agents\default\quarantine\some-file.dcm | Select-Object -First 50
 ```
 
 ---
@@ -1026,48 +1051,56 @@ dcmdump data/quarantine/some-file.dcm | head -50
 
 > ⚠️ This deletes all stored images and database records.
 
-```bash
-docker compose down -v          # stop containers and delete DB volume
-rm -rf data/received/*          # delete stored files
-rm -rf data/quarantine/*        # delete quarantined files
-docker compose up -d            # restart fresh
+```powershell
+Stop-Service DicomArchiveAgent*, DicomArchiveServer
+psql -U postgres -c "DROP DATABASE dicom_archive;" -c "CREATE DATABASE dicom_archive OWNER dicom;"
+Remove-Item C:\ProgramData\DicomArchive\received\* -Recurse -Force
+Remove-Item C:\ProgramData\DicomArchive\agents\*\staging\*, C:\ProgramData\DicomArchive\agents\*\quarantine\* -Recurse -Force
+Start-Service DicomArchiveServer, DicomArchiveAgent*
 ```
 
 ---
 
 ## 14. Directory Structure
 
+### On a Windows machine
+
+```
+C:\Program Files\DicomArchive\        Code — replaced by every update
+├── server\                           Self-contained .NET server (DicomArchive.Server.exe, wwwroot\)
+├── server.previous\                  Version before the last update (for rollback)
+├── agent\                            Agent Python files + WinSW service wrapper
+├── agent.previous\
+└── venvs\<hash>\                     Python environment, one per requirements.txt version
+
+C:\ProgramData\DicomArchive\          Config + data — never touched by updates
+├── server\
+│   ├── server.settings.json          Server configuration (contains secrets)
+│   └── logs\
+├── received\                         Archive (default LOCAL_STORAGE_PATH)
+└── agents\<instance>\                One folder per agent instance ("default" unless named)
+    ├── agent.env                     Agent configuration (contains the API key)
+    ├── DicomArchiveAgent*.exe/.xml   Service wrapper (regenerated by updates)
+    ├── staging\                      Durable queue: received, not yet confirmed stored
+    ├── quarantine\                   Failed/rejected files for review
+    └── logs\
+```
+
+### Repository
+
 ```
 dicom-archive/
-├── agent/                      Ingest agent source
-│   ├── agent.py                Main DICOM SCP service
-│   ├── storage.py              Pluggable blob storage (local/S3/Azure)
-│   ├── database.py             Postgres schema + write queries
-│   ├── .env                    Your local configuration (not committed to git)
-│   ├── .env.example            Configuration template
-│   ├── Dockerfile
-│   └── requirements.txt
-│
-├── server-dotnet/              .NET API server, web UI, routing engine (deployed by Compose)
+├── agent/                      Ingest agent source (Python)
+├── server-dotnet/              .NET API server, web UI, routing engine
 │   └── DicomArchive.Server/
-│       ├── Dockerfile          Built from the repo root (needs aspire/ServiceDefaults)
 │       └── wwwroot/index.html  Web management UI
-│
 ├── server/                     Legacy Python server (reference only, not deployed)
-│   ├── server.py               FastAPI application
-│   ├── db.py                   Postgres read/write queries
-│   ├── router.py               Routing engine (C-STORE SCU)
-│   ├── web/
-│   │   └── index.html          Web management UI
-│   ├── Dockerfile
-│   └── requirements.txt
-│
-├── data/                       Runtime data (created by you, not in git)
-│   ├── received/               Stored DICOM files
-│   ├── staging/                Agent queue (received, not yet confirmed stored)
-│   └── quarantine/             Failed/rejected files for review
-│
-├── docker-compose.yml          Orchestration
+├── aspire/                     .NET Aspire local development environment
+├── deploy/windows/
+│   ├── build-release.sh        Builds the Windows release zip
+│   ├── scripts/                Install / Update / Uninstall PowerShell scripts
+│   └── templates/              Config file and service wrapper templates
+├── tests/                      Server unit tests
 └── INSTALL.md                  This document
 ```
 
@@ -1077,88 +1110,88 @@ dicom-archive/
 
 | Port | Protocol | Service | Direction | Notes |
 |------|----------|---------|-----------|-------|
-| 11112 | TCP | DICOM SCP (agent) | Inbound from modalities | Must be reachable from modality network |
-| 8080 | TCP | Web UI + REST API (server) | Inbound from browsers/agents | Restrict to internal network |
-| 5432 | TCP | Postgres | Internal only | Not exposed externally by default |
+| 11112 | TCP | DICOM SCP (agent) | Inbound from modalities | One port per agent instance (`LISTEN_PORT`) |
+| 8080 | TCP | Web UI + REST API (server) | Inbound from browsers/agents | Restrict to internal network (`Urls`) |
+| 2575 | TCP | HL7 MLLP (server) | Inbound from RIS / interface engine | Only when `HL7_ENABLED`; firewall rule added manually |
+| 5432 | TCP | Postgres | Server → Postgres | Keep closed to everything except the server |
 
 > **Security note:** Port 8080 has no authentication in the current version.
-> Restrict access using a firewall rule or reverse proxy (nginx with basic auth)
-> if deploying outside a trusted lab network.
+> Restrict access with Windows Firewall (e.g. edit the *DICOM Archive* rule's remote
+> addresses) or a reverse proxy if deploying outside a trusted network.
 
 ---
 
 ## 16. Updating
 
-### Manual update (current default)
+Updates are a zip you build and copy; nothing on the Windows machine needs git, .NET
+or Docker.
 
-Pull the latest code and rebuild:
+1. **Build** on your build machine:
+   ```bash
+   git pull
+   deploy/windows/build-release.sh          # dist/dicom-archive-<date>-<commit>.zip
+   ```
+2. **Copy** the zip to each machine (server first, then agent machines). Unblock and
+   extract it as in [Step 3](#step-3--copy-and-extract-the-release).
+3. **Run** in an elevated PowerShell:
+   ```powershell
+   cd C:\Install\dicom-archive-<new-version>\scripts
+   Set-ExecutionPolicy -Scope Process Bypass
+   .\Update-DicomArchive.ps1
+   ```
 
-```bash
-git pull
-docker compose down
-docker compose build --no-cache
-docker compose up -d
+The update script:
+- updates whatever is installed on that machine: the server, every agent instance, or both
+- prepares the Python environment **before** stopping anything, and downloads packages
+  only when `requirements.txt` changed
+- stops the services, keeps the current code as `*.previous`, installs the new code
+- starts the services and checks the server's `/healthz` and that each agent is running.
+  If anything fails, it **automatically restores the previous version**
+- never touches `C:\ProgramData\DicomArchive` (config, logs, queue, archive)
+
+The database schema updates automatically when the server starts. New columns and
+tables are added without touching existing data.
+
+**Roll back** to the version before the last update:
+```powershell
+.\Update-DicomArchive.ps1 -Rollback      # run again to roll forward
 ```
 
-The database schema updates automatically on startup — new columns are added
-non-destructively and existing data is preserved. Agents re-register automatically
-when they restart.
-
-> The agent container will be unavailable for a few seconds during restart.
-> Any C-STORE associations attempted during that window will fail at the modality
-> and should be retried. Images already stored are unaffected.
-
----
-
-### Automatic updates with Watchtower (optional, future)
-
-[Watchtower](https://containrrr.dev/watchtower/) monitors running containers and
-restarts them automatically when a new image is available in a container registry.
-This is useful when agents are deployed at multiple sites and manual SSH + rebuild
-on each host becomes impractical.
-
-**Prerequisites:**
-- Images must be published to a registry (Docker Hub, GitHub Container Registry, etc.)
-  rather than built locally. This requires a CI/CD pipeline (e.g. GitHub Actions)
-  that builds and pushes a new image on every code change.
-
-**To enable:** open `docker-compose.yml` and uncomment the `watchtower` service block
-at the bottom of the file. The configuration is already written — it just needs
-uncommenting:
-
-```yaml
-watchtower:
-  image: containrrr/watchtower
-  restart: unless-stopped
-  volumes:
-    - /var/run/docker.sock:/var/run/docker.sock
-  command: --interval 3600 dicom-archive-agent-1 dicom-archive-server-1
-  environment:
-    - WATCHTOWER_CLEANUP=true
+**Which version is installed?**
+```powershell
+Get-Content 'C:\Program Files\DicomArchive\server\VERSION', 'C:\Program Files\DicomArchive\agent\VERSION'
 ```
 
-Once enabled, Watchtower checks for new images every hour and restarts the agent
-and server containers if updates are found. Postgres is intentionally excluded —
-database updates are handled by the application schema migration on startup.
+> During the restart, which takes under a minute, the agent refuses DICOM sends. Most
+> modalities queue and retry; otherwise resend. Images already received are safe in
+> the agent's staging folder and are uploaded when it starts again.
 
-**Update cadence:** the `--interval 3600` value is in seconds (1 hour). Adjust to
-taste — `86400` for daily, `300` for every 5 minutes during active development.
+> **Database rollback:** schema changes only add columns and tables, so an older server
+> runs against a newer database. Back up Postgres before major updates
+> (`pg_dump -U dicom -Fc dicom_archive > dicom_archive.dump`).
 
 ---
 
 ## Quick Reference Card
 
 ```
-Start:     docker compose up -d
-Stop:      docker compose down
-Logs:      docker compose logs -f agent
-           docker compose logs -f server
-Status:    docker compose ps
+Status:    Get-Service DicomArchive*
+Health:    Invoke-WebRequest http://localhost:8080/healthz -UseBasicParsing
+Restart:   Restart-Service DicomArchiveServer
+           Restart-Service DicomArchiveAgent
+Logs:      C:\ProgramData\DicomArchive\server\logs\
+           C:\ProgramData\DicomArchive\agents\<instance>\logs\
+Config:    C:\ProgramData\DicomArchive\server\server.settings.json
+           C:\ProgramData\DicomArchive\agents\<instance>\agent.env
 Web UI:    http://<host>:8080
 DICOM:     <host>:11112  AE: ARCHIVE_SCP
 
-Confirm agent registered:
-  docker compose logs agent | grep -i register
+Update (from the extracted new release's scripts folder, elevated):
+  .\Update-DicomArchive.ps1
+  .\Update-DicomArchive.ps1 -Rollback
+
+Follow agent log:
+  Get-Content C:\ProgramData\DicomArchive\agents\default\logs\agent-ARCHIVE_SCP.log -Tail 50 -Wait
 
 Test echo (dcmtk):
   echoscu -aec ARCHIVE_SCP <host> 11112
@@ -1167,13 +1200,7 @@ Send test file (dcmtk):
   storescu -aec ARCHIVE_SCP <host> 11112 test.dcm
 
 DB shell:
-  docker compose exec postgres psql -U dicom -d dicom_archive
-
-List registered agents (DB):
-  SELECT ae_title, host, instances_received, last_seen FROM agents;
-
-Check routing log (DB):
-  SELECT status, attempts, last_error FROM routing_log ORDER BY queued_at DESC LIMIT 10;
+  psql -U dicom -d dicom_archive
 ```
 
 ---

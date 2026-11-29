@@ -115,6 +115,15 @@ public static class Extensions
             var seqUrl = builder.Configuration.GetConnectionString("seq");
             if (!string.IsNullOrWhiteSpace(seqUrl))
                 loggerConfig.WriteTo.Seq(seqUrl);
+
+            // Rolling daily log files (used by the Windows Service install).
+            var logPath = builder.Configuration["LOG_PATH"];
+            if (!string.IsNullOrWhiteSpace(logPath))
+                loggerConfig.WriteTo.File(
+                    Path.Combine(logPath, $"{builder.Environment.ApplicationName}-.log"),
+                    rollingInterval: RollingInterval.Day,
+                    retainedFileCountLimit: 30,
+                    shared: true);
         }, writeToProviders: true);
 
         return builder;

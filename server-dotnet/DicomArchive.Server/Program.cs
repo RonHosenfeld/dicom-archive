@@ -5,8 +5,33 @@ using DicomArchive.Server.Middleware;
 using DicomArchive.Server.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting.WindowsServices;
 
-var builder = WebApplication.CreateBuilder(args);
+// ── Host ──────────────────────────────────────────────────────────────────────
+// As a Windows Service the process starts in C:\Windows\System32, so the content
+// root (wwwroot, appsettings.json) must be pinned to the install folder.
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+{
+    Args = args,
+    ContentRootPath = WindowsServiceHelpers.IsWindowsService() ? AppContext.BaseDirectory : null,
+});
+builder.Services.AddWindowsService(o => o.ServiceName = "DicomArchiveServer"); // no-op unless run by the SCM
+
+// Site configuration lives outside the install folder so updates never overwrite it.
+// Precedence: appsettings.json < site settings file < environment variables.
+var siteSettings = builder.Configuration["DICOMARCHIVE_SETTINGS"];
+if (string.IsNullOrWhiteSpace(siteSettings) && OperatingSystem.IsWindows())
+    siteSettings = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        "DicomArchive", "server", "server.settings.json");
+if (!string.IsNullOrWhiteSpace(siteSettings))
+{
+    builder.Configuration.AddJsonFile(siteSettings, optional: true, reloadOnChange: false);
+    builder.Configuration.AddEnvironmentVariables();
+    // Listen addresses from the site file, e.g. "http://0.0.0.0:8080"
+    if (builder.Configuration["Urls"] is { Length: > 0 } urls)
+        builder.WebHost.UseUrls(urls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+}
 
 // ── Aspire service defaults ───────────────────────────────────────────────────
 // Adds OpenTelemetry tracing + metrics, health checks, service discovery,
