@@ -29,6 +29,31 @@ public class CoercionServiceTests
         Assert.Equal(wantPatientId, ds.GetSingleValue<string>(DicomTag.PatientID));
     }
 
+    [Theory]
+    [InlineData("add")]
+    [InlineData("remove")]
+    public void Absent_values_stay_absent(string action)
+    {
+        var ds = new DicomDataset { { DicomTag.PatientName, "Doe^Jane" } };
+
+        CoercionService.Apply(ds, action, "X_");
+
+        Assert.False(ds.Contains(DicomTag.AccessionNumber));
+        Assert.False(ds.Contains(DicomTag.PatientID));
+    }
+
+    [Fact]
+    public void Empty_value_is_not_given_a_prefix_only_value()
+    {
+        // An empty AccessionNumber (common for unscheduled exams) next to a real PatientID.
+        var ds = Dataset("", "PID1");
+
+        CoercionService.Apply(ds, "add", "X_");
+
+        Assert.Equal("", ds.GetSingleValueOrDefault(DicomTag.AccessionNumber, ""));
+        Assert.Equal("X_PID1", ds.GetSingleValue<string>(DicomTag.PatientID));
+    }
+
     [Fact]
     public void Prefix_that_exceeds_the_VR_length_does_not_throw()
     {
