@@ -448,6 +448,12 @@ public class RouterService(
                     try
                     {
                         var dicomFile = await DicomFile.OpenAsync(blob.Path, FileReadOption.ReadLargeOnDemand);
+
+                        // Coercion edits header values in memory only; the stored file is
+                        // untouched and pixel data still streams from disk on send.
+                        if (!string.IsNullOrEmpty(dest.CoercionAction) && !string.IsNullOrEmpty(dest.CoercionPrefix))
+                            CoercionService.Apply(dicomFile.Dataset, dest.CoercionAction, dest.CoercionPrefix);
+
                         prepared.Add((entry, dicomFile, blob));
                     }
                     catch

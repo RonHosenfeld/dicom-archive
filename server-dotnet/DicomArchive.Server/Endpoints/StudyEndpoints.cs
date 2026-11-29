@@ -1,4 +1,7 @@
+using System.IO.Compression;
 using DicomArchive.Server.Data;
+using DicomArchive.Server.Services;
+using FellowOakDicom;
 using Microsoft.EntityFrameworkCore;
 
 namespace DicomArchive.Server.Endpoints;
@@ -13,6 +16,7 @@ public static class StudyEndpoints
         app.MapGet("/api/series/{seriesUid}/instances", GetSeriesInstances);
         app.MapGet("/api/instances/{instanceUid}", GetInstance);
         app.MapGet("/api/instances/{instanceUid}/file", DownloadInstance);
+        app.MapGet("/api/studies/{studyUid}/download", DownloadStudy);
         app.MapGet("/api/stats", GetStats);
         app.MapGet("/api/identity-conflicts", ListIdentityConflicts);
         app.MapPost("/api/identity-conflicts/{id:int}/resolve", ResolveIdentityConflict);
@@ -70,7 +74,13 @@ public static class StudyEndpoints
     {
         var exam = await db.Exams
             .Include(e => e.Patient)
-            .FirstOrDefaultAsync(e => e.StudyUid == studyUid);
+            .Where(e => e.StudyUid == studyUid)
+            .Select(e => new {
+                e.Id, e.StudyUid, e.StudyDate, e.StudyTime, e.Accession,
+                e.Description, e.Modality, e.ReferringPhysician,
+                Patient = new { e.Patient.PatientId, e.Patient.Name, e.Patient.BirthDate, e.Patient.Sex },
+            })
+            .FirstOrDefaultAsync();
         return exam is null ? Results.NotFound() : Results.Ok(exam);
     }
 
@@ -146,6 +156,96 @@ public static class StudyEndpoints
         var n = await db.IdentityConflicts.Where(c => c.Id == id)
             .ExecuteUpdateAsync(s => s.SetProperty(c => c.Resolved, true));
         return n == 0 ? Results.NotFound() : Results.Ok(new { ok = true });
+    }
+
+    static async Task DownloadStudy(
+        HttpContext httpContext,
+        ArchiveDbContext db,
+        StorageService storage,
+        string studyUid,
+        bool anonymize = false)
+    {
+        // Only instances whose bytes are confirmed in storage (pending/failed rows have no blob).
+        var seriesList = await db.Series
+            .AsNoTracking()
+            .Include(s => s.Instances.Where(i => i.Status == "stored"))
+            .Where(s => s.Exam.StudyUid == studyUid && s.Instances.Any(i => i.Status == "stored"))
+            .OrderBy(s => s.SeriesNumber)
+            .ToListAsync();
+
+        var allInstances = seriesList.SelectMany(s => s.Instances).ToList();
+        if (allInstances.Count == 0)
+        {
+            httpContext.Response.StatusCode = 404;
+            return;
+        }
+
+        // Allow sync IO for this request only — ZipArchive.Dispose writes the
+        // central directory synchronously and there is no async ZipArchive API.
+        // This lets us stream directly to the response instead of buffering the
+        // entire ZIP in memory, which matters for large exams (100MB+).
+        var syncIoFeature = httpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpBodyControlFeature>();
+        if (syncIoFeature is not null)
+            syncIoFeature.AllowSynchronousIO = true;
+
+        httpContext.Response.ContentType = "application/zip";
+        httpContext.Response.Headers["Content-Disposition"] =
+            $"attachment; filename=\"{studyUid}.zip\"";
+
+        // Stream the ZIP directly to the response body so the browser receives
+        // bytes immediately and large exams don't consume server memory.
+        using var zip = new ZipArchive(httpContext.Response.Body, ZipArchiveMode.Create, leaveOpen: true);
+
+        var seriesIndex = 0;
+        foreach (var series in seriesList)
+        {
+            seriesIndex++;
+            var seriesFolder = $"Series_{seriesIndex:D3}";
+            if (!string.IsNullOrWhiteSpace(series.Description))
+                seriesFolder += $"_{SanitizeFileName(series.Description)}";
+
+            var instanceIndex = 0;
+            foreach (var instance in series.Instances.OrderBy(i => i.InstanceNumber))
+            {
+                instanceIndex++;
+                var entryName = $"{seriesFolder}/IMG_{instanceIndex:D3}.dcm";
+                var entry = zip.CreateEntry(entryName, CompressionLevel.Fastest);
+                await using var entryStream = entry.Open();
+
+                if (anonymize)
+                {
+                    // Header-only edit: pixel data is read on demand from the blob while writing.
+                    using var blob = await storage.GetLocalFileAsync(instance.BlobKey);
+                    var dcmFile = await DicomFile.OpenAsync(blob.Path, FellowOakDicom.FileReadOption.ReadLargeOnDemand);
+                    AnonymizationService.Anonymize(dcmFile.Dataset);
+                    var anonPath = Path.Combine(Path.GetTempPath(), $"dcm_anon_{Guid.NewGuid():N}.dcm");
+                    try
+                    {
+                        await dcmFile.SaveAsync(anonPath);
+                        await using var anon = File.OpenRead(anonPath);
+                        await anon.CopyToAsync(entryStream);
+                    }
+                    finally
+                    {
+                        try { File.Delete(anonPath); } catch { /* best effort */ }
+                    }
+                }
+                else
+                {
+                    // Stream straight from storage, adding the Part 10 preamble to legacy blobs.
+                    var (raw, length) = await storage.OpenReadAsync(instance.BlobKey, httpContext.RequestAborted);
+                    var (stream, _) = await DicomPart10.NormaliseAsync(raw, length, httpContext.RequestAborted);
+                    await using (stream)
+                        await stream.CopyToAsync(entryStream, httpContext.RequestAborted);
+                }
+            }
+        }
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
     }
 
     static async Task<IResult> GetStats(ArchiveDbContext db)

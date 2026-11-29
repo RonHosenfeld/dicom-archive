@@ -4,6 +4,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DICOM Archive</title>
+  <script src="https://unpkg.com/dicom-parser@1.8.21/dist/dicomParser.min.js"></script>
+  <script src="https://unpkg.com/cornerstone-core@2.6.1/dist/cornerstone.min.js"></script>
+  <script src="https://unpkg.com/cornerstone-math@0.1.10/dist/cornerstoneMath.min.js"></script>
+  <script src="https://unpkg.com/hammerjs@2.0.8/hammer.min.js"></script>
+  <script src="https://unpkg.com/cornerstone-tools@6.0.10/dist/cornerstoneTools.min.js"></script>
   <style>
     :root {
       --bg: #0b0f1a; --surface: #131825; --surface2: #1c2235;
@@ -183,6 +188,29 @@
     .bar-value { width: 90px; font-size: 11px; color: var(--text); font-variant-numeric: tabular-nums; }
     .metrics-section { margin-bottom: 28px; }
     .metrics-section-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+
+    /* DICOM Viewer */
+    #viewerPanel { position: fixed; inset: 0; z-index: 900; background: #000; display: flex; flex-direction: column; }
+    #viewerPanel.hidden { display: none !important; }
+    .viewer-toolbar { display: flex; align-items: center; gap: 10px; padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; flex-wrap: wrap; }
+    .viewer-toolbar .btn-icon { color: var(--text); font-size: 16px; }
+    .viewer-toolbar .spacer { flex: 1; }
+    #viewerInfo { font-size: 13px; color: var(--text); font-weight: 500; }
+    #viewerImageIndex { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    #viewerLoadTime { font-size: 11px; color: var(--muted); }
+    .viewer-body { display: flex; flex: 1; min-height: 0; }
+    .viewer-thumbs { width: 120px; background: var(--surface); border-right: 1px solid var(--border); overflow-y: auto; flex-shrink: 0; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .viewer-thumb { padding: 8px 6px; background: var(--surface2); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; font-size: 11px; color: var(--muted); text-align: center; word-break: break-word; transition: all 0.15s; }
+    .viewer-thumb:hover { border-color: var(--accent); color: var(--text); }
+    .viewer-thumb.active { border-color: var(--accent); color: var(--accent); background: rgba(79,142,247,0.1); }
+    .viewer-viewport { flex: 1; position: relative; min-width: 0; }
+    #viewerCanvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; -webkit-user-select: none; user-select: none; outline: none; }
+    .viewer-mode-toggle { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); background: var(--surface2); border: 1px solid var(--border); border-radius: 6px; padding: 3px 4px; }
+    .viewer-mode-toggle button { background: none; border: none; color: var(--muted); font-size: 11px; padding: 2px 8px; border-radius: 4px; cursor: pointer; }
+    .viewer-mode-toggle button.active { background: var(--accent); color: #fff; }
+    .viewer-tool-btn { background: var(--surface2); border: 1px solid var(--border); color: var(--muted); font-size: 12px; padding: 4px 10px; border-radius: 5px; cursor: pointer; }
+    .viewer-tool-btn:hover { color: var(--text); border-color: var(--accent); }
+    .viewer-tool-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
   </style>
 </head>
 <body>
@@ -356,6 +384,33 @@
   </main>
 </div>
 
+<!-- DICOM Viewer Panel -->
+<div id="viewerPanel" class="hidden">
+  <div class="viewer-toolbar">
+    <button class="btn-icon" onclick="closeViewer()" title="Close viewer">✕</button>
+    <span id="viewerInfo"></span>
+    <span id="viewerImageIndex"></span>
+    <div class="spacer"></div>
+    <button class="viewer-tool-btn active" id="toolWL" onclick="setViewerTool('wl')" title="Window/Level (left drag)">W/L</button>
+    <button class="viewer-tool-btn" id="toolZoom" onclick="setViewerTool('zoom')" title="Zoom (left drag)">Zoom</button>
+    <button class="viewer-tool-btn" id="toolPan" onclick="setViewerTool('pan')" title="Pan (left drag)">Pan</button>
+    <button class="viewer-tool-btn" onclick="resetViewerView()" title="Reset window/level and zoom">Reset</button>
+    <div class="viewer-mode-toggle">
+      <button id="modeServer" class="active" onclick="setLoadingMode('server')">Server</button>
+      <button id="modeBlob" onclick="setLoadingMode('blob')">Blob</button>
+    </div>
+    <span id="viewerLoadTime"></span>
+    <select id="viewerSeriesSelect" style="width:auto;max-width:200px;font-size:12px;padding:4px 24px 4px 8px;background:var(--surface2);border:1px solid var(--border);border-radius:5px;color:var(--text)" onchange="switchSeries(this.value)">
+    </select>
+  </div>
+  <div class="viewer-body">
+    <div class="viewer-thumbs" id="viewerThumbs"></div>
+    <div class="viewer-viewport">
+      <div id="viewerCanvas"></div>
+    </div>
+  </div>
+</div>
+
 <!-- Toasts -->
 <div class="toast-container" id="toastContainer"></div>
 
@@ -377,6 +432,14 @@
     <div class="form-check" style="margin-top:8px">
       <label class="toggle"><input type="checkbox" id="agentEnabled"><span class="toggle-slider"></span></label>
       <span style="font-size:13px">Enabled</span>
+    </div>
+    <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
+      <label style="font-size:12px;font-weight:600;text-transform:uppercase;color:var(--text-muted);letter-spacing:.5px">Performance</label>
+      <div class="form-group" style="margin-top:6px">
+        <label>Instance Concurrency</label>
+        <input type="number" id="agentInstanceConcurrency" min="1" max="64" placeholder="default: 4">
+        <div class="form-hint">Max parallel instance downloads per study. Leave empty to use agent default.</div>
+      </div>
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
@@ -424,6 +487,22 @@
           <option value="">Select agent...</option>
         </select>
         <div class="form-hint">The remote agent that will pull and C-STORE the images to this destination's AE/host/port.</div>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>Coercion</label>
+      <select id="destCoercionAction" onchange="toggleCoercionFields()">
+        <option value="">None</option>
+        <option value="add">Add Prefix</option>
+        <option value="remove">Remove Prefix</option>
+      </select>
+      <div class="form-hint">Prepend or strip a prefix on AccessionNumber and PatientID when routing to this destination.</div>
+    </div>
+    <div id="coercionFields" class="hidden">
+      <div class="form-group">
+        <label>Prefix *</label>
+        <input type="text" id="destCoercionPrefix" placeholder="e.g. ABC">
+        <div class="form-hint">The prefix to add or remove from AccessionNumber and PatientID.</div>
       </div>
     </div>
     <div class="form-check">
@@ -589,6 +668,27 @@
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
       <button class="btn btn-green" onclick="confirmRouteStudy()">▶ Route Now</button>
+    </div>
+  </div>
+
+  <!-- Download Study Modal -->
+  <div class="modal hidden" id="downloadStudyModal">
+    <div class="modal-title">Download Study</div>
+    <p style="color:var(--muted);font-size:13px;margin-bottom:16px">Download all instances as a single ZIP file.</p>
+    <div class="form-group">
+      <label>Study</label>
+      <input type="text" id="downloadStudyUID" readonly style="font-family:monospace;font-size:12px">
+    </div>
+    <div class="form-group">
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+        <input type="checkbox" id="downloadAnonymize" style="width:auto">
+        Anonymize patient data
+      </label>
+      <span style="color:var(--muted);font-size:12px">Replaces patient name, ID, and other identifying information with "ANONYMOUS"</span>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="confirmDownloadStudy()">⬇ Download ZIP</button>
     </div>
   </div>
 
@@ -792,6 +892,8 @@ async function renderStudyList(filters = {}) {
                     ${state.destinations.filter(d=>d.enabled).map(d=>`<option value="${d.id}">${d.name}</option>`).join('')}
                   </select>
                   <button class="btn btn-sm btn-green" onclick="routeStudyFromRow('${s.study_uid}')">▶</button>
+                  <button class="btn btn-sm btn-secondary" onclick="openDownloadStudyModal('${s.study_uid}')" title="Download study as ZIP">⬇</button>
+                  <button class="btn btn-sm btn-primary" onclick="openViewer('study','${s.study_uid}')" title="View images">👁</button>
                 </div>
               </td>
             </tr>`).join('')
@@ -845,6 +947,7 @@ async function openStudy(studyUid, patientLabel, studyDate) {
   view.innerHTML = `
     <div style="margin-bottom:12px">
       <button class="btn btn-secondary btn-sm" onclick="openStudyHeader('${studyUid}')">🏷 View DICOM Header</button>
+      <button class="btn btn-secondary btn-sm" onclick="openDownloadStudyModal('${studyUid}')">⬇ Download Study</button>
     </div>
     <div class="table-wrap">
       <table>
@@ -858,7 +961,9 @@ async function openStudy(studyUid, patientLabel, studyDate) {
             <td>${s.laterality ? `<span class="badge badge-purple">${s.laterality}</span>` : '—'}</td>
             <td>${s.view_position ? `<span class="badge badge-blue">${s.view_position}</span>` : '—'}</td>
             <td>${s.instance_count}</td>
-            <td><span class="badge badge-muted">Click to view instances</span></td>
+            <td onclick="event.stopPropagation()" style="white-space:nowrap">
+              <button class="btn btn-sm btn-primary" onclick="openViewer('series','${s.series_uid}')" title="View images">👁 View</button>
+            </td>
           </tr>`).join('')}
         </tbody>
       </table>
@@ -895,6 +1000,7 @@ async function openSeries(seriesUid, seriesLabel) {
             <td class="font-mono" style="font-size:10px" title="${i.sha256}">${i.sha256?.slice(0,12)+'…' || '—'}</td>
             <td>
               <div class="flex gap-2">
+                <button class="btn btn-sm btn-primary" onclick="openViewer('instance','${i.instance_uid}')" title="View image">👁</button>
                 <button class="btn btn-sm btn-secondary" onclick="openInstanceHeader('${i.instance_uid}')" title="View DICOM tags">🏷</button>
                 <a href="/api/instances/${i.instance_uid}/file" download class="btn btn-sm btn-secondary">⬇ DCM</a>
                 <select class="route-select" id="rsel_i_${i.instance_uid}">
@@ -1195,13 +1301,16 @@ function openAgentModal(id) {
   document.getElementById('agentAE').value      = a.ae_title;
   document.getElementById('agentDesc').value    = a.description || '';
   document.getElementById('agentEnabled').checked = a.enabled;
+  document.getElementById('agentInstanceConcurrency').value = a.config_instance_concurrency ?? '';
   openModal('agentModal');
 }
 
 async function saveAgent() {
+  const icVal = document.getElementById('agentInstanceConcurrency').value.trim();
   const body = {
     description: document.getElementById('agentDesc').value.trim() || null,
     enabled:     document.getElementById('agentEnabled').checked,
+    config_instance_concurrency: icVal ? parseInt(icVal) || null : null,
   };
   await api('PATCH', `/agents/${_editingAgentId}`, body);
   toast('Agent updated');
@@ -1247,6 +1356,7 @@ async function loadDestinations() {
         ${d.routing_mode === 'remote'
           ? `<span class="badge badge-purple">Remote</span>${d.remote_agent_ae ? `<div class="text-muted" style="font-size:11px;margin-top:2px">Agent: ${esc(d.remote_agent_ae)}</div>` : ''}`
           : '<span class="badge badge-blue">Direct</span>'}
+        ${d.coercion_action ? `<div class="text-muted" style="font-size:11px;margin-top:2px">${d.coercion_action === 'add' ? '+' : '−'}Prefix: ${esc(d.coercion_prefix||'')}</div>` : ''}
       </td>
       <td>
         <div class="flex items-center gap-2">
@@ -1267,6 +1377,11 @@ async function loadDestinations() {
 function toggleRemoteFields() {
   const mode = document.getElementById('destRoutingMode').value;
   document.getElementById('remoteFields').classList.toggle('hidden', mode !== 'remote');
+}
+
+function toggleCoercionFields() {
+  const action = document.getElementById('destCoercionAction').value;
+  document.getElementById('coercionFields').classList.toggle('hidden', !action);
 }
 
 function populateRemoteAgentDropdown(selectedAE = '') {
@@ -1301,31 +1416,41 @@ function openDestModal(id = null) {
     document.getElementById('destDesc').value    = d.description || '';
     document.getElementById('destEnabled').checked = d.enabled;
     document.getElementById('destRoutingMode').value = d.routing_mode || 'direct';
+    document.getElementById('destCoercionAction').value = d.coercion_action || '';
+    document.getElementById('destCoercionPrefix').value = d.coercion_prefix || '';
     toggleRemoteFields();
+    toggleCoercionFields();
   } else {
-    ['destName','destAE','destHost','destDesc'].forEach(id => document.getElementById(id).value = '');
+    ['destName','destAE','destHost','destDesc','destCoercionPrefix'].forEach(id => document.getElementById(id).value = '');
     document.getElementById('destPort').value = '104';
     document.getElementById('destEnabled').checked = true;
     document.getElementById('destRoutingMode').value = 'direct';
+    document.getElementById('destCoercionAction').value = '';
     toggleRemoteFields();
+    toggleCoercionFields();
   }
   openModal('destModal');
 }
 
 async function saveDest() {
   const routingMode = document.getElementById('destRoutingMode').value;
+  const coercionAction = document.getElementById('destCoercionAction').value || null;
+  const coercionPrefix = document.getElementById('destCoercionPrefix').value.trim() || null;
   const body = {
-    name:            document.getElementById('destName').value.trim(),
-    ae_title:        document.getElementById('destAE').value.trim().toUpperCase(),
-    host:            document.getElementById('destHost').value.trim(),
-    port:            parseInt(document.getElementById('destPort').value),
-    description:     document.getElementById('destDesc').value.trim() || null,
-    enabled:         document.getElementById('destEnabled').checked,
-    routing_mode:    routingMode,
-    remote_agent_ae: routingMode === 'remote' ? (document.getElementById('destRemoteAgentAE').value || null) : null,
+    name:             document.getElementById('destName').value.trim(),
+    ae_title:         document.getElementById('destAE').value.trim().toUpperCase(),
+    host:             document.getElementById('destHost').value.trim(),
+    port:             parseInt(document.getElementById('destPort').value),
+    description:      document.getElementById('destDesc').value.trim() || null,
+    enabled:          document.getElementById('destEnabled').checked,
+    routing_mode:     routingMode,
+    remote_agent_ae:  routingMode === 'remote' ? (document.getElementById('destRemoteAgentAE').value || null) : null,
+    coercion_action:  coercionAction,
+    coercion_prefix:  coercionAction ? coercionPrefix : null,
   };
   if (!body.name || !body.ae_title || !body.host) return toast('Name, AE Title and Host are required', 'error');
   if (routingMode === 'remote' && !body.remote_agent_ae) return toast('Remote Agent AE is required for remote destinations', 'error');
+  if (coercionAction && !coercionPrefix) return toast('Prefix is required when coercion is enabled', 'error');
   try {
     if (state.editingDest) {
       await api('PUT', `/destinations/${state.editingDest}`, body);
@@ -1583,6 +1708,22 @@ async function confirmRouteStudy() {
   if (!destId) return toast('Select a destination', 'error');
   await api('POST', `/route/study/${_pendingRouteStudy}/to/${destId}`);
   toast(`Routing study queued → ${state.destinations.find(d=>d.id==destId)?.name}`);
+  closeModal();
+}
+
+// ── Download study modal ──────────────────────────────────────────────────────
+let _pendingDownloadStudy = null;
+
+function openDownloadStudyModal(studyUid) {
+  _pendingDownloadStudy = studyUid;
+  document.getElementById('downloadStudyUID').value = studyUid;
+  document.getElementById('downloadAnonymize').checked = false;
+  openModal('downloadStudyModal');
+}
+
+function confirmDownloadStudy() {
+  const anonymize = document.getElementById('downloadAnonymize').checked;
+  window.location.href = `/api/studies/${_pendingDownloadStudy}/download?anonymize=${anonymize}`;
   closeModal();
 }
 
@@ -1919,5 +2060,6 @@ document.addEventListener('visibilitychange', () => {
   loadDashboard();
 })();
 </script>
+<script src="viewer.js"></script>
 </body>
 </html>

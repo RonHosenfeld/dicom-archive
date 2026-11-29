@@ -86,6 +86,8 @@ public class AeDestination
     public bool Enabled { get; set; } = true;
     public string RoutingMode { get; set; } = "direct";
     public string? RemoteAgentAe { get; set; }
+    public string? CoercionAction { get; set; }
+    public string? CoercionPrefix { get; set; }
     public DateTime? CreatedAt { get; set; }
     public DateTime? UpdatedAt { get; set; }
 }
@@ -191,6 +193,7 @@ public class Agent
     public DateTime? LastSeen { get; set; }
     public long InstancesReceived { get; set; }
     public int? ListenPort { get; set; }
+    public int? ConfigInstanceConcurrency { get; set; }
     /// <summary>Instances staged on the agent but not yet confirmed stored (from heartbeat).</summary>
     public int StagingBacklog { get; set; }
     /// <summary>Age in seconds of the oldest un-confirmed staged instance (from heartbeat).</summary>

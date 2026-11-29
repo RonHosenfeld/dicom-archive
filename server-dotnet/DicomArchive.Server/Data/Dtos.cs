@@ -5,10 +5,10 @@ record AgentRegistration(string AeTitle, string Host, int? ListenPort, string? S
 record AgentHeartbeat(string AeTitle, long InstancesDelta, int? StagingBacklog = null, int? StagingOldestSeconds = null);
 
 // AgentEndpoints
-record AgentUpdate(string? Description, bool? Enabled);
+record AgentUpdate(string? Description, bool? Enabled, int? ConfigInstanceConcurrency);
 
 // DestinationEndpoints
-record DestinationIn(string Name, string AeTitle, string Host, int Port, string? Description, bool Enabled, string RoutingMode = "direct", string? RemoteAgentAe = null);
+record DestinationIn(string Name, string AeTitle, string Host, int Port, string? Description, bool Enabled, string RoutingMode = "direct", string? RemoteAgentAe = null, string? CoercionAction = null, string? CoercionPrefix = null);
 
 // RuleEndpoints
 record RuleIn(string Name, int Priority, bool Enabled, string? MatchModality, string? MatchAeTitle, string? MatchReceivingAe, string? MatchBodyPart, string? MatchDescriptionPattern, string? MatchReferringPattern, bool OnReceive, string? Description, List<int> DestinationIds,

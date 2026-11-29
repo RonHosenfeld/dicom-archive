@@ -467,7 +467,10 @@ public static class IngestEndpoints
         await db.SaveChangesAsync();
         logger.LogInformation("Agent registered: [{AeTitle}] from {Host}", ae, body.Host);
 
-        return Results.Ok(new { ok = true, agent });
+        var config = new Dictionary<string, int>();
+        if (agent.ConfigInstanceConcurrency is int ic) config["instance_concurrency"] = ic;
+
+        return Results.Ok(new { ok = true, agent, config });
     }
 
     static async Task<IResult> Heartbeat(ArchiveDbContext db, [FromBody] AgentHeartbeat? body, ILogger<Program> logger)
@@ -494,7 +497,10 @@ public static class IngestEndpoints
         }
         await db.SaveChangesAsync();
 
-        return Results.Ok(new { ok = true });
+        var config = new Dictionary<string, int>();
+        if (agent.ConfigInstanceConcurrency is int ic) config["instance_concurrency"] = ic;
+
+        return Results.Ok(new { ok = true, config });
     }
 
     // ── Pending routes (polling endpoint for remote agents) ─────────────────────
@@ -553,6 +559,7 @@ public static class IngestEndpoints
         {
             id = e.Id,
             study_uid = e.StudyUid,
+            destination_id = e.DestinationId,
             destination_ae_title = e.Destination?.AeTitle,
             destination_host = e.Destination?.Host,
             destination_port = e.Destination?.Port ?? 104,
@@ -588,14 +595,60 @@ public static class IngestEndpoints
         DicomArchive.Server.Services.StorageService storage,
         ILogger<Program> logger,
         string instanceUid,
-        CancellationToken ct)
+        CancellationToken ct,
+        [FromQuery(Name = "destination_id")] int? destinationId = null)
     {
         var instance = await db.Instances.AsNoTracking()
             .FirstOrDefaultAsync(i => i.InstanceUid == instanceUid && i.Status == "stored", ct);
         if (instance is null) return Results.NotFound(new { error = "Instance not found" });
 
-        // Streams from storage (previously copied to a temp file that was never deleted).
+        // Coercion rewrites header values, so a coercing destination can't take the stored
+        // bytes as-is. Everything else streams straight from storage.
+        if (destinationId is int destId)
+        {
+            var dest = await db.AeDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == destId, ct);
+            if (dest is not null && !string.IsNullOrEmpty(dest.CoercionAction) && !string.IsNullOrEmpty(dest.CoercionPrefix))
+                return await CoercedDownloadAsync(storage, logger, instance.BlobKey, instanceUid,
+                    dest.CoercionAction, dest.CoercionPrefix, ct);
+        }
+
         return await DicomBlobResults.FileAsync(storage, logger, instance.BlobKey, $"{instanceUid}.dcm", ct);
+    }
+
+    /// <summary>
+    /// Writes a coerced copy to a temp file (large pixel data is read on demand, never held in
+    /// memory) and streams it; the temp file is deleted when the response stream closes.
+    /// </summary>
+    static async Task<IResult> CoercedDownloadAsync(
+        DicomArchive.Server.Services.StorageService storage, ILogger logger, string blobKey,
+        string instanceUid, string action, string prefix, CancellationToken ct)
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"dcm_coerced_{Guid.NewGuid():N}.dcm");
+        try
+        {
+            using (var blob = await storage.GetLocalFileAsync(blobKey))
+            {
+                var dicomFile = await FellowOakDicom.DicomFile.OpenAsync(
+                    blob.Path, FellowOakDicom.FileReadOption.ReadLargeOnDemand);
+                CoercionService.Apply(dicomFile.Dataset, action, prefix);
+                await dicomFile.SaveAsync(tmp);
+            }
+
+            var stream = new FileStream(tmp, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16,
+                FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose);
+            return Results.Stream(stream, "application/dicom", $"{instanceUid}.dcm");
+        }
+        catch (FileNotFoundException ex)
+        {
+            try { File.Delete(tmp); } catch { /* best effort */ }
+            logger.LogError("Indexed blob is missing from storage: {BlobKey} ({Error})", blobKey, ex.Message);
+            return Results.Problem($"Stored file for this instance is missing ({blobKey})", statusCode: 404);
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch { /* best effort */ }
+            throw;
+        }
     }
 
     // ── Remote routing acknowledgment ────────────────────────────────────────────
