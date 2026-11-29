@@ -6,4 +6,7 @@
   <Folder Name="/server-dotnet/">
     <Project Path="server-dotnet/DicomArchive.Server/DicomArchive.Server.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DicomArchive.Server.Tests/DicomArchive.Server.Tests.csproj" />
+  </Folder>
 </Solution>

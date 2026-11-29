@@ -18,21 +18,25 @@ public static class DicomHeaderEndpoints
         var inst = await db.Instances.FirstOrDefaultAsync(i => i.InstanceUid == instanceUid);
         if (inst is null) return Results.NotFound();
 
-        string? path = null;
+        // Local backend: parse the stored file in place (no copy); header-only read.
+        LocalBlobFile blob;
         try
         {
-            path = await storage.FetchToTempAsync(inst.BlobKey);
-            var dicomFile = await DicomFile.OpenAsync(path, FileReadOption.SkipLargeTags);
+            blob = await storage.GetLocalFileAsync(inst.BlobKey);
+        }
+        catch (FileNotFoundException)
+        {
+            return Results.Problem($"Stored file for this instance is missing ({inst.BlobKey})", statusCode: 404);
+        }
+
+        using (blob)
+        {
+            var dicomFile = await DicomFile.OpenAsync(blob.Path, FileReadOption.SkipLargeTags);
 
             var meta = ExtractTags(dicomFile.FileMetaInfo);
             var dataset = ExtractTags(dicomFile.Dataset);
 
             return Results.Ok(new { meta, dataset });
-        }
-        finally
-        {
-            if (path is not null && File.Exists(path))
-                File.Delete(path);
         }
     }
 

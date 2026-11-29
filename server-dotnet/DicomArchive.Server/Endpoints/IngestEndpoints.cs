@@ -19,7 +19,12 @@ public static class IngestEndpoints
             .RequireAuthorization("AgentPolicy");
 
         group.MapPost("/prepare", Prepare);
-        group.MapPut("/upload/{instanceId:int}", Upload).DisableAntiforgery();
+        // DBT / multi-frame objects routinely exceed Kestrel's 30 MB default body limit.
+        // MAX_UPLOAD_BYTES (default 10 GiB) is applied to this endpoint only.
+        var maxUploadBytes = app.Configuration.GetValue<long?>("MAX_UPLOAD_BYTES") ?? 10L * 1024 * 1024 * 1024;
+        group.MapPut("/upload/{instanceId:int}", Upload)
+            .DisableAntiforgery()
+            .WithMetadata(new RequestSizeLimitAttribute(maxUploadBytes));
         group.MapPost("/confirm", Confirm);
 
         // Keep register/heartbeat under /ingest — agents need these too
@@ -69,6 +74,61 @@ public static class IngestEndpoints
         return Convert.ToInt32(result);
     }
 
+    /// <summary>Runs a query and returns the first row's values (DBNull → null), or null if no row.</summary>
+    private static async Task<object?[]?> QueryRowAsync(ArchiveDbContext db, string sql, params object?[] parameters)
+    {
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync();
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            var p = cmd.CreateParameter();
+            p.ParameterName = $"p{i}";
+            p.Value = parameters[i] ?? DBNull.Value;
+            cmd.Parameters.Add(p);
+        }
+
+        await using var reader = await cmd.ExecuteReaderAsync();
+        if (!await reader.ReadAsync()) return null;
+        var row = new object?[reader.FieldCount];
+        for (int i = 0; i < row.Length; i++)
+        {
+            if (reader.IsDBNull(i)) continue;
+            // Npgsql surfaces PostgreSQL 'date' as DateTime via GetValue; normalise to DateOnly.
+            row[i] = reader.GetDataTypeName(i) == "date"
+                ? reader.GetFieldValue<DateOnly>(i)
+                : reader.GetValue(i);
+        }
+        return row;
+    }
+
+    /// <summary>
+    /// Records a patient-identity inconsistency once per (patient, study, field).
+    /// Unresolved conflicts are surfaced at GET /api/identity-conflicts and must
+    /// exclude the patient from automatic prior selection.
+    /// </summary>
+    private static async Task RecordIdentityConflictAsync(ArchiveDbContext db, ILogger logger,
+        int patientId, PrepareRequest body, string field, string existing, string incoming)
+    {
+        var inserted = await UpsertReturningIdAsync(db, """
+            WITH ins AS (
+                INSERT INTO patient_identity_conflicts
+                    (patient_id, study_uid, instance_uid, field, existing_value, incoming_value, sending_ae)
+                VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6)
+                ON CONFLICT (patient_id, study_uid, field) DO NOTHING
+                RETURNING 1)
+            SELECT COUNT(*) FROM ins
+            """, patientId, body.StudyUid ?? "", body.InstanceUid, field, existing, incoming, body.SendingAe);
+        if (inserted > 0)
+            logger.LogWarning(
+                "Patient identity conflict on {Field} for patients.id={PatientId} study={StudyUid}: existing '{Existing}' vs incoming '{Incoming}'",
+                field, patientId, body.StudyUid, existing, incoming);
+    }
+
     // ── Step 1: Prepare ────────────────────────────────────────────────────────
 
     static async Task<IResult> Prepare(
@@ -80,48 +140,135 @@ public static class IngestEndpoints
         if (string.IsNullOrEmpty(body.InstanceUid))
             return Results.BadRequest(new { ok = false, error = "Missing instance_uid" });
 
+        // Duplicate send of an identical, already-stored object (modality re-send,
+        // agent retry after a lost confirm response): nothing to upload, nothing to route.
+        if (!string.IsNullOrEmpty(body.Sha256))
+        {
+            var existing = await db.Instances.AsNoTracking()
+                .Where(i => i.InstanceUid == body.InstanceUid)
+                .Select(i => new { i.Id, i.Status, i.Sha256, i.BlobKey })
+                .FirstOrDefaultAsync();
+            if (existing is { Status: "stored" } &&
+                string.Equals(existing.Sha256, body.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogInformation("Prepare: instance {Uid} already stored with identical SHA-256 — skipping upload",
+                    body.InstanceUid);
+                return Results.Ok(new
+                {
+                    ok             = true,
+                    already_stored = true,
+                    instance_id    = existing.Id,
+                    blob_key       = existing.BlobKey,
+                });
+            }
+        }
+
         // Use raw SQL upserts — safe under concurrent requests from parallel workers.
+
+        // ── Resolve patient identity (PatientID + issuer; never merge missing IDs) ──
+        var identity = PatientIdentity.Resolve(body);
+        var birthDate = ParseDate(body.PatientBirthDate);
+        var sex = NormaliseSex(body.PatientSex);
+
+        // Read what we already know so identity conflicts can be flagged for review.
+        var known = await QueryRowAsync(db, """
+            SELECT id, birth_date, sex FROM patients WHERE patient_id = @p0 AND issuer = @p1
+            """, identity.PatientId, identity.Issuer);
 
         // ── Upsert patient ──
         var patientId = await UpsertReturningIdAsync(db, """
-            INSERT INTO patients (patient_id, name, created_at)
-            VALUES (@p0, @p1, NOW())
-            ON CONFLICT (patient_id) DO UPDATE
-                SET name = COALESCE(EXCLUDED.name, patients.name)
+            INSERT INTO patients (patient_id, issuer, name, birth_date, sex, id_missing, created_at)
+            VALUES (@p0, @p1, @p2, @p3, @p4, @p5, NOW())
+            ON CONFLICT (patient_id, issuer) DO UPDATE
+                SET name       = COALESCE(EXCLUDED.name, patients.name),
+                    birth_date = COALESCE(patients.birth_date, EXCLUDED.birth_date),
+                    sex        = COALESCE(patients.sex, EXCLUDED.sex)
             RETURNING id
-            """, body.PatientId ?? "UNKNOWN", body.PatientName);
+            """, identity.PatientId, identity.Issuer, body.PatientName,
+                 (object?)birthDate ?? DBNull.Value, (object?)sex ?? DBNull.Value, identity.Missing);
+
+        if (known is not null && !identity.Missing)
+        {
+            if (known[1] is DateOnly kb && birthDate is { } ib && kb != ib)
+                await RecordIdentityConflictAsync(db, logger, patientId, body, "birth_date", kb.ToString("yyyy-MM-dd"), ib.ToString("yyyy-MM-dd"));
+            var ks = known[2] as string;
+            if (!string.IsNullOrWhiteSpace(ks) && sex is not null && !string.Equals(ks.Trim(), sex, StringComparison.OrdinalIgnoreCase))
+                await RecordIdentityConflictAsync(db, logger, patientId, body, "sex", ks.Trim(), sex);
+        }
 
         // ── Upsert exam ──
-        var examId = await UpsertReturningIdAsync(db, """
-            INSERT INTO exams (patient_id, study_uid, study_date, modality,
+        // modality   = primary modality: the first *image* modality seen (SR/KO/PR/DOC/OT
+        //              never pin it, so a CAD report arriving first no longer mislabels a study)
+        // modalities = every modality present in the study (ModalitiesInStudy)
+        var modality = (body.Modality ?? "").Trim().ToUpperInvariant();
+        var examRow = await QueryRowAsync(db, """
+            INSERT INTO exams (patient_id, study_uid, study_date, modality, modalities,
                                accession, description, referring_physician, created_at)
-            VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, NOW())
+            VALUES (@p0, @p1, @p2, NULLIF(@p3, ''),
+                    CASE WHEN @p3 = '' THEN '{}'::text[] ELSE ARRAY[@p3] END,
+                    @p4, @p5, @p6, NOW())
             ON CONFLICT (study_uid) DO UPDATE
                 SET study_date          = COALESCE(EXCLUDED.study_date, exams.study_date),
                     accession           = COALESCE(EXCLUDED.accession, exams.accession),
                     description         = COALESCE(EXCLUDED.description, exams.description),
-                    referring_physician = COALESCE(EXCLUDED.referring_physician, exams.referring_physician)
-            RETURNING id
+                    referring_physician = COALESCE(EXCLUDED.referring_physician, exams.referring_physician),
+                    modality            = CASE
+                        WHEN EXCLUDED.modality IS NULL THEN exams.modality
+                        WHEN exams.modality IS NULL THEN EXCLUDED.modality
+                        WHEN exams.modality IN ('SR','KO','PR','DOC','OT')
+                             AND EXCLUDED.modality NOT IN ('SR','KO','PR','DOC','OT') THEN EXCLUDED.modality
+                        ELSE exams.modality END,
+                    modalities          = ARRAY(SELECT DISTINCT m
+                                                FROM unnest(exams.modalities || EXCLUDED.modalities) AS m
+                                                ORDER BY m)
+            RETURNING id, patient_id
             """, patientId, body.StudyUid ?? "",
                  (object?)ParseDate(body.StudyDate) ?? DBNull.Value,
-                 body.Modality,
+                 modality,
                  (object?)body.AccessionNumber ?? DBNull.Value,
                  (object?)body.StudyDescription ?? DBNull.Value,
                  (object?)body.ReferringPhysician ?? DBNull.Value);
+        var examId = Convert.ToInt32(examRow![0]);
+
+        // The study already belongs to a different patient: never silently re-home it,
+        // but flag it — a wrong-patient study must not be selected as someone's prior.
+        var examPatientId = Convert.ToInt32(examRow[1]);
+        if (examPatientId != patientId)
+            await RecordIdentityConflictAsync(db, logger, examPatientId, body, "study_patient",
+                $"patients.id={examPatientId}", $"patients.id={patientId} ({identity.PatientId}^{identity.Issuer})");
+
+        // ── Link the study to its HL7 order (same accession, same patient) ──
+        // Marks the order completed and releases any order-triggered prior request that is
+        // still waiting for its lead time: the exam is here, priors are needed now.
+        if (!string.IsNullOrWhiteSpace(body.AccessionNumber))
+        {
+            await db.Database.ExecuteSqlRawAsync("""
+                WITH o AS (
+                    UPDATE orders
+                    SET study_uid = {0}, updated_at = NOW(),
+                        status = CASE WHEN status IN ('scheduled', 'in_progress', 'held') THEN 'completed' ELSE status END
+                    WHERE accession = {1} AND patient_id = {2} AND study_uid IS NULL
+                    RETURNING order_key)
+                UPDATE prior_route_requests r SET not_before = NOW()
+                FROM o
+                WHERE r.trigger_key = 'ORDER:' || o.order_key AND r.status = 'pending' AND r.not_before > NOW()
+                """, body.StudyUid ?? "", body.AccessionNumber.Trim(), patientId);
+        }
 
         // ── Upsert series ──
         var seriesId = await UpsertReturningIdAsync(db, """
-            INSERT INTO series (exam_id, series_uid, body_part,
+            INSERT INTO series (exam_id, series_uid, body_part, modality,
                                 series_number, description, laterality, view_position, created_at)
-            VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, NOW())
+            VALUES (@p0, @p1, @p2, NULLIF(@p3, ''), @p4, @p5, @p6, @p7, NOW())
             ON CONFLICT (series_uid) DO UPDATE
                 SET body_part      = COALESCE(EXCLUDED.body_part, series.body_part),
+                    modality       = COALESCE(series.modality, EXCLUDED.modality),
                     series_number  = COALESCE(EXCLUDED.series_number, series.series_number),
                     description    = COALESCE(EXCLUDED.description, series.description),
                     laterality     = COALESCE(EXCLUDED.laterality, series.laterality),
                     view_position  = COALESCE(EXCLUDED.view_position, series.view_position)
             RETURNING id
-            """, examId, body.SeriesUid ?? "", body.BodyPart,
+            """, examId, body.SeriesUid ?? "", body.BodyPart, modality,
                  (object?)body.SeriesNumber ?? DBNull.Value,
                  (object?)body.SeriesDescription ?? DBNull.Value,
                  (object?)body.Laterality ?? DBNull.Value,
@@ -184,20 +331,39 @@ public static class IngestEndpoints
         StorageService storage,
         ILogger<Program> logger,
         int instanceId,
-        HttpRequest request)
+        HttpRequest request,
+        CancellationToken ct)
     {
-        var instance = await db.Instances.FindAsync(instanceId);
+        var instance = await db.Instances.FindAsync([instanceId], ct);
         if (instance is null)
             return Results.NotFound(new { ok = false, error = "Instance not found" });
 
         if (string.IsNullOrEmpty(instance.BlobKey))
             return Results.BadRequest(new { ok = false, error = "Instance has no blob_key — call /prepare first" });
 
-        await storage.StoreFromStreamAsync(instance.BlobKey, request.Body);
+        StoredBlob stored;
+        try
+        {
+            // Hash is computed over the bytes the server actually writes; the blob is
+            // only committed if it matches the SHA-256 / size declared at /prepare.
+            stored = await storage.StoreFromStreamAsync(
+                instance.BlobKey, request.Body, instance.Sha256, instance.SizeBytes, ct);
+        }
+        catch (BlobIntegrityException ex)
+        {
+            logger.LogWarning("Upload rejected for instance {Id}: {Error}", instanceId, ex.Message);
+            return Results.UnprocessableEntity(new { ok = false, error = ex.Message });
+        }
 
-        logger.LogInformation("Upload: instance {Id} blob written to {Key}", instanceId, instance.BlobKey);
+        instance.Sha256    = stored.Sha256;
+        instance.SizeBytes = stored.Bytes;
+        instance.Status    = "uploaded";
+        await db.SaveChangesAsync(ct);
 
-        return Results.Ok(new { ok = true });
+        logger.LogInformation("Upload: instance {Id} verified ({Bytes} bytes, sha256 {Sha}) → {Key}",
+            instanceId, stored.Bytes, stored.Sha256, instance.BlobKey);
+
+        return Results.Ok(new { ok = true, sha256 = stored.Sha256, size_bytes = stored.Bytes });
     }
 
     // ── Step 3: Confirm ────────────────────────────────────────────────────────
@@ -205,6 +371,7 @@ public static class IngestEndpoints
     static async Task<IResult> Confirm(
         ArchiveDbContext db,
         RouterService router,
+        RoutingQueueSignal queueSignal,
         StorageService storage,
         ILogger<Program> logger,
         [FromBody] ConfirmRequest body)
@@ -217,7 +384,7 @@ public static class IngestEndpoints
         if (instance is null)
             return Results.NotFound(new { ok = false, error = "Instance not found" });
 
-        // Verify SHA-256 matches what was declared at prepare time
+        // instance.Sha256 is now the server-computed hash of the stored bytes (set by Upload)
         if (!string.IsNullOrEmpty(body.Sha256) &&
             !string.IsNullOrEmpty(instance.Sha256) &&
             !string.Equals(instance.Sha256, body.Sha256, StringComparison.OrdinalIgnoreCase))
@@ -225,25 +392,48 @@ public static class IngestEndpoints
             return Results.BadRequest(new { ok = false, error = "SHA-256 mismatch" });
         }
 
+        // Idempotent: an agent retrying a confirm whose response was lost must not
+        // trigger a second round of routing.
+        if (instance.Status == "stored")
+            return Results.Ok(new { ok = true, routes_queued = 0, already_stored = true });
+
+        if (instance.Status != "uploaded")
+            return Results.Conflict(new { ok = false,
+                error = $"Instance is '{instance.Status}' — upload has not been verified; re-upload before confirming" });
+
         instance.Status = "stored";
         if (!string.IsNullOrEmpty(instance.BlobKey))
             instance.BlobUri = storage.GetBlobUri(instance.BlobKey);
         await db.SaveChangesAsync();
 
         // ── Trigger routing engine ──
-        var queued = await router.EvaluateAndQueueAsync(
-            instance.Id,
-            instance.Series?.Exam?.Modality ?? "",
-            instance.SendingAe             ?? "",
-            instance.ReceivingAe           ?? "",
-            instance.Series?.BodyPart      ?? "",
-            instance.Series?.Exam?.StudyUid         ?? "",
-            instance.Series?.Exam?.Description      ?? "",
-            instance.Series?.Exam?.ReferringPhysician ?? ""
-        );
+        int queued;
+        try
+        {
+            queued = await router.EvaluateAndQueueAsync(
+                instance.Id,
+                instance.Series?.Modality ?? instance.Series?.Exam?.Modality ?? "",
+                instance.SendingAe             ?? "",
+                instance.ReceivingAe           ?? "",
+                instance.Series?.BodyPart      ?? "",
+                instance.Series?.Exam?.StudyUid         ?? "",
+                instance.Series?.Exam?.Description      ?? "",
+                instance.Series?.Exam?.ReferringPhysician ?? "",
+                instance.Series?.Exam?.Modalities
+            );
+        }
+        catch (Exception ex)
+        {
+            // Routing must not be silently skipped: roll the instance back to 'uploaded'
+            // so the agent's retry re-runs confirm (and therefore rule evaluation).
+            logger.LogError(ex, "Routing evaluation failed for instance {Id} — confirm will be retried", instance.Id);
+            instance.Status = "uploaded";
+            await db.SaveChangesAsync();
+            return Results.Problem("Routing evaluation failed; retry confirm", statusCode: 503);
+        }
 
         if (queued > 0)
-            _ = Task.Run(() => router.ProcessQueueAsync());
+            queueSignal.Notify();
 
         logger.LogInformation("Confirm: instance {Id} stored, {Routes} route(s) queued",
             instance.Id, queued);
@@ -283,7 +473,7 @@ public static class IngestEndpoints
         return Results.Ok(new { ok = true, agent, config });
     }
 
-    static async Task<IResult> Heartbeat(ArchiveDbContext db, [FromBody] AgentHeartbeat? body)
+    static async Task<IResult> Heartbeat(ArchiveDbContext db, [FromBody] AgentHeartbeat? body, ILogger<Program> logger)
     {
         if (body?.AeTitle is null) return Results.BadRequest("Missing body or ae_title");
         var ae = body.AeTitle.ToUpper();
@@ -297,6 +487,14 @@ public static class IngestEndpoints
 
         agent.LastSeen          = DateTime.UtcNow;
         agent.InstancesReceived += body.InstancesDelta;
+        if (body.StagingBacklog is { } backlog)
+        {
+            agent.StagingBacklog       = backlog;
+            agent.StagingOldestSeconds = body.StagingOldestSeconds ?? 0;
+            if (backlog > 0)
+                logger.LogWarning("Agent [{Ae}] has {Backlog} staged instance(s) not yet stored (oldest {Age}s)",
+                    ae, backlog, agent.StagingOldestSeconds);
+        }
         await db.SaveChangesAsync();
 
         var config = new Dictionary<string, int>();
@@ -377,7 +575,7 @@ public static class IngestEndpoints
     static async Task<IResult> ListStudyInstances(ArchiveDbContext db, string studyUid)
     {
         var instances = await db.Instances
-            .Where(i => i.Series.Exam.StudyUid == studyUid)
+            .Where(i => i.Series.Exam.StudyUid == studyUid && i.Status == "stored")
             .Select(i => new
             {
                 instance_uid = i.InstanceUid,
@@ -385,7 +583,7 @@ public static class IngestEndpoints
                 size_bytes = i.SizeBytes,
                 sha256 = i.Sha256,
                 series_uid = i.Series.SeriesUid,
-                modality = i.Series.Exam.Modality,
+                modality = i.Series.Modality ?? i.Series.Exam.Modality,
             })
             .ToListAsync();
 
@@ -395,30 +593,62 @@ public static class IngestEndpoints
     static async Task<IResult> DownloadInstance(
         ArchiveDbContext db,
         DicomArchive.Server.Services.StorageService storage,
+        ILogger<Program> logger,
         string instanceUid,
+        CancellationToken ct,
         [FromQuery(Name = "destination_id")] int? destinationId = null)
     {
-        var instance = await db.Instances.FirstOrDefaultAsync(i => i.InstanceUid == instanceUid);
+        var instance = await db.Instances.AsNoTracking()
+            .FirstOrDefaultAsync(i => i.InstanceUid == instanceUid && i.Status == "stored", ct);
         if (instance is null) return Results.NotFound(new { error = "Instance not found" });
 
-        var localPath = await storage.FetchToTempAsync(instance.BlobKey);
-
-        // Apply coercion if a destination with coercion settings is specified
-        if (destinationId.HasValue)
+        // Coercion rewrites header values, so a coercing destination can't take the stored
+        // bytes as-is. Everything else streams straight from storage.
+        if (destinationId is int destId)
         {
-            var dest = await db.AeDestinations.FindAsync(destinationId.Value);
+            var dest = await db.AeDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == destId, ct);
             if (dest is not null && !string.IsNullOrEmpty(dest.CoercionAction) && !string.IsNullOrEmpty(dest.CoercionPrefix))
-            {
-                var dicomFile = await FellowOakDicom.DicomFile.OpenAsync(localPath);
-                DicomArchive.Server.Services.CoercionService.Apply(dicomFile.Dataset, dest.CoercionAction, dest.CoercionPrefix);
-                var coercedPath = localPath + ".coerced.dcm";
-                await dicomFile.SaveAsync(coercedPath);
-                try { File.Delete(localPath); } catch { }
-                localPath = coercedPath;
-            }
+                return await CoercedDownloadAsync(storage, logger, instance.BlobKey, instanceUid,
+                    dest.CoercionAction, dest.CoercionPrefix, ct);
         }
 
-        return Results.File(localPath, "application/dicom", $"{instanceUid}.dcm");
+        return await DicomBlobResults.FileAsync(storage, logger, instance.BlobKey, $"{instanceUid}.dcm", ct);
+    }
+
+    /// <summary>
+    /// Writes a coerced copy to a temp file (large pixel data is read on demand, never held in
+    /// memory) and streams it; the temp file is deleted when the response stream closes.
+    /// </summary>
+    static async Task<IResult> CoercedDownloadAsync(
+        DicomArchive.Server.Services.StorageService storage, ILogger logger, string blobKey,
+        string instanceUid, string action, string prefix, CancellationToken ct)
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"dcm_coerced_{Guid.NewGuid():N}.dcm");
+        try
+        {
+            using (var blob = await storage.GetLocalFileAsync(blobKey))
+            {
+                var dicomFile = await FellowOakDicom.DicomFile.OpenAsync(
+                    blob.Path, FellowOakDicom.FileReadOption.ReadLargeOnDemand);
+                CoercionService.Apply(dicomFile.Dataset, action, prefix);
+                await dicomFile.SaveAsync(tmp);
+            }
+
+            var stream = new FileStream(tmp, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16,
+                FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose);
+            return Results.Stream(stream, "application/dicom", $"{instanceUid}.dcm");
+        }
+        catch (FileNotFoundException ex)
+        {
+            try { File.Delete(tmp); } catch { /* best effort */ }
+            logger.LogError("Indexed blob is missing from storage: {BlobKey} ({Error})", blobKey, ex.Message);
+            return Results.Problem($"Stored file for this instance is missing ({blobKey})", statusCode: 404);
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch { /* best effort */ }
+            throw;
+        }
     }
 
     // ── Remote routing acknowledgment ────────────────────────────────────────────
@@ -432,6 +662,23 @@ public static class IngestEndpoints
         entry.Status = "delivered";
         entry.CompletedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
+
+        // Instances arrived while the agent was delivering — route the study again
+        // once it is stable (the active-route unique index is free now).
+        if (entry.ResendAfterAck)
+        {
+            db.RemoteRoutingLog.Add(new RemoteRoutingLogEntry
+            {
+                StudyUid       = entry.StudyUid,
+                RuleId         = entry.RuleId,
+                DestinationId  = entry.DestinationId,
+                RemoteAgentAe  = entry.RemoteAgentAe,
+                Status         = "waiting",
+                LastInstanceAt = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
+            logger.LogInformation("Remote route {Id}: late instances arrived during delivery — study re-queued", id);
+        }
 
         logger.LogInformation("Remote route {Id} acknowledged as delivered (study={StudyUid})", id, entry.StudyUid);
         return Results.Ok(new { ok = true });
@@ -461,22 +708,32 @@ public static class IngestEndpoints
     // ── Manual routing (unchanged, no auth required) ───────────────────────────
 
     static async Task<IResult> RouteInstance(
-        RouterService router, string instanceUid, int destId)
+        RouterService router, RoutingQueueSignal queueSignal, string instanceUid, int destId)
     {
-        _ = Task.Run(() => router.RouteInstanceAsync(instanceUid, destId));
+        var (ok, error) = await router.RouteInstanceAsync(instanceUid, destId);
+        if (!ok) return Results.NotFound(new { ok = false, error });
+        queueSignal.Notify();
         return Results.Ok(new { ok = true, message = $"Routing {instanceUid} queued" });
     }
 
     static async Task<IResult> RouteStudy(
-        RouterService router, string studyUid, int destId)
+        RouterService router, RoutingQueueSignal queueSignal, string studyUid, int destId)
     {
-        _ = Task.Run(() => router.RouteStudyAsync(studyUid, destId));
-        return Results.Ok(new { ok = true, message = $"Routing study {studyUid} queued" });
+        var (ok, error, queued) = await router.RouteStudyAsync(studyUid, destId);
+        if (!ok) return Results.NotFound(new { ok = false, error });
+        queueSignal.Notify();
+        return Results.Ok(new { ok = true, queued, message = $"Routing study {studyUid} queued" });
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────────
 
-    private static DateOnly? ParseDate(string? val)
+    internal static string? NormaliseSex(string? val)
+    {
+        var v = val?.Trim().ToUpperInvariant();
+        return v is "M" or "F" or "O" ? v : null;
+    }
+
+    internal static DateOnly? ParseDate(string? val)
     {
         if (string.IsNullOrEmpty(val) || val.Length != 8) return null;
         if (int.TryParse(val[..4], out var y) &&
@@ -498,6 +755,10 @@ public record PrepareRequest
     public string? SendingAe { get; init; }
     public string? PatientId { get; init; }
     public string? PatientName { get; init; }
+    /// <summary>(0010,0021) Issuer of Patient ID, or the agent's DEFAULT_PATIENT_ID_ISSUER.</summary>
+    public string? IssuerOfPatientId { get; init; }
+    public string? PatientBirthDate { get; init; }
+    public string? PatientSex { get; init; }
     public string? StudyUid { get; init; }
     public string? StudyDate { get; init; }
     public string? SeriesUid { get; init; }
@@ -528,3 +789,25 @@ public record ConfirmRequest
     public string? Sha256 { get; init; }
 }
 
+
+/// <summary>
+/// The archive's patient key: PatientID qualified by its issuer (assigning authority).
+/// Instances without a usable PatientID get a per-study placeholder so unrelated
+/// studies are never merged into one "UNKNOWN" patient.
+/// </summary>
+public readonly record struct PatientIdentity(string PatientId, string Issuer, bool Missing)
+{
+    public const string MissingIssuerPrefix = "urn:missing-patient-id:";
+
+    public static PatientIdentity Resolve(PrepareRequest body) =>
+        Resolve(body.PatientId, body.IssuerOfPatientId, body.StudyUid ?? body.InstanceUid);
+
+    /// <summary>Shared by live ingest and the bulk importer so both file patients identically.</summary>
+    public static PatientIdentity Resolve(string? patientId, string? issuer, string? studyUid)
+    {
+        var pid = patientId?.Trim();
+        if (string.IsNullOrEmpty(pid) || pid.Equals("UNKNOWN", StringComparison.OrdinalIgnoreCase))
+            return new("UNKNOWN", MissingIssuerPrefix + (studyUid ?? ""), true);
+        return new(pid, issuer?.Trim() ?? "", false);
+    }
+}

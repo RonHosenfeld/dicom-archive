@@ -4,6 +4,10 @@ public class Patient
 {
     public int Id { get; set; }
     public string PatientId { get; set; } = "";
+    /// <summary>Issuer of Patient ID (assigning authority). Identity = (PatientId, Issuer).</summary>
+    public string Issuer { get; set; } = "";
+    /// <summary>True for per-study placeholders created when an instance carried no PatientID.</summary>
+    public bool IdMissing { get; set; }
     public string? Name { get; set; }
     public DateOnly? BirthDate { get; set; }
     public string? Sex { get; set; }
@@ -21,7 +25,10 @@ public class Exam
     public string? StudyTime { get; set; }
     public string? Accession { get; set; }
     public string? Description { get; set; }
+    /// <summary>Primary (image) modality of the study.</summary>
     public string? Modality { get; set; }
+    /// <summary>Every modality present in the study (union over all series).</summary>
+    public List<string> Modalities { get; set; } = [];
     public string? ReferringPhysician { get; set; }
     public DateTime? CreatedAt { get; set; }
 
@@ -34,6 +41,7 @@ public class Series
     public int Id { get; set; }
     public int ExamId { get; set; }
     public string SeriesUid { get; set; } = "";
+    public string? Modality { get; set; }
     public int? SeriesNumber { get; set; }
     public DateOnly? SeriesDate { get; set; }
     public string? BodyPart { get; set; }
@@ -97,6 +105,18 @@ public class RoutingRule
     public string? MatchDescriptionPattern { get; set; }
     public string? MatchReferringPattern { get; set; }
     public bool OnReceive { get; set; }
+
+    // ── Prior routing: when this rule first matches a study, also send that patient's priors ──
+    /// <summary>Also send priors when an HL7 order for a matching procedure is received (Phase 7).</summary>
+    public bool OnOrder { get; set; }
+    /// <summary>How many prior studies to send (null / 0 = none).</summary>
+    public int? PriorCount { get; set; }
+    /// <summary>Prior must contain one of these modalities; null = the rule's modality, else the trigger study's.</summary>
+    public List<string>? PriorModalities { get; set; }
+    /// <summary>Only priors at most this many years older than the trigger study.</summary>
+    public int? PriorMaxAgeYears { get; set; }
+    /// <summary>Regex (case-insensitive) a prior's study description must match, e.g. MAMMO|BREAST.</summary>
+    public string? PriorDescriptionPattern { get; set; }
     public string? Description { get; set; }
     public DateTime? CreatedAt { get; set; }
     public DateTime? UpdatedAt { get; set; }
@@ -124,6 +144,12 @@ public class RoutingLogEntry
     public string? LastError { get; set; }
     public DateTime? QueuedAt { get; set; }
     public DateTime? SentAt { get; set; }
+    /// <summary>Earliest time a 'failed' entry may be retried (exponential backoff).</summary>
+    public DateTime? NextAttemptAt { get; set; }
+    /// <summary>Lease timestamp while 'sending'; expired leases are re-queued.</summary>
+    public DateTime? ClaimedAt { get; set; }
+    /// <summary>Lower sends first: current exams 100, priors 200.</summary>
+    public int Priority { get; set; } = 100;
 
     public Instance? Instance { get; set; }
     public RoutingRule? Rule { get; set; }
@@ -145,6 +171,10 @@ public class RemoteRoutingLogEntry
     public DateTime? PublishedAt { get; set; }
     public DateTime? ClaimedAt { get; set; }
     public DateTime? CompletedAt { get; set; }
+    /// <summary>Last time an instance of this study arrived; drives the stability window.</summary>
+    public DateTime? LastInstanceAt { get; set; }
+    /// <summary>Instances arrived while the agent was delivering; re-route after the ack.</summary>
+    public bool ResendAfterAck { get; set; }
 
     public RoutingRule? Rule { get; set; }
     public AeDestination? Destination { get; set; }
@@ -164,4 +194,189 @@ public class Agent
     public long InstancesReceived { get; set; }
     public int? ListenPort { get; set; }
     public int? ConfigInstanceConcurrency { get; set; }
+    /// <summary>Instances staged on the agent but not yet confirmed stored (from heartbeat).</summary>
+    public int StagingBacklog { get; set; }
+    /// <summary>Age in seconds of the oldest un-confirmed staged instance (from heartbeat).</summary>
+    public int StagingOldestSeconds { get; set; }
+}
+
+public class PatientIdentityConflict
+{
+    public int Id { get; set; }
+    public int? PatientId { get; set; }
+    public string StudyUid { get; set; } = "";
+    public string? InstanceUid { get; set; }
+    public string Field { get; set; } = "";
+    public string? ExistingValue { get; set; }
+    public string? IncomingValue { get; set; }
+    public string? SendingAe { get; set; }
+    public DateTime? DetectedAt { get; set; }
+    public bool Resolved { get; set; }
+
+    public Patient? Patient { get; set; }
+}
+
+/// <summary>A read-only directory tree of pre-existing DICOM files, cataloged in place.</summary>
+public class StorageVolume
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+    public string RootPath { get; set; } = "";
+    public string? Description { get; set; }
+    public DateTime? CreatedAt { get; set; }
+}
+
+/// <summary>One crawl of a storage volume (or a sub-path of it).</summary>
+public class ImportJob
+{
+    public int Id { get; set; }
+    public int VolumeId { get; set; }
+    public string SubPath { get; set; } = "";
+    public string DefaultIssuer { get; set; } = "";
+    public bool ComputeSha256 { get; set; }
+    public int Workers { get; set; } = 8;
+    /// <summary>queued → running → completed | failed; paused / cancelled by the operator.</summary>
+    public string Status { get; set; } = "queued";
+    public long FilesSeen { get; set; }
+    public long FilesSkipped { get; set; }
+    public long FilesIndexed { get; set; }
+    public long FilesDuplicate { get; set; }
+    public long FilesNotDicom { get; set; }
+    public long FilesFailed { get; set; }
+    public long BytesIndexed { get; set; }
+    public string? CurrentPath { get; set; }
+    public string? LastError { get; set; }
+    public DateTime? CreatedAt { get; set; }
+    public DateTime? StartedAt { get; set; }
+    public DateTime? FinishedAt { get; set; }
+    public DateTime? UpdatedAt { get; set; }
+
+    public StorageVolume Volume { get; set; } = null!;
+}
+
+/// <summary>Per-file import outcome; also the checkpoint that makes crawls resumable and incremental.</summary>
+public class ImportFile
+{
+    public long Id { get; set; }
+    public int VolumeId { get; set; }
+    public int? JobId { get; set; }
+    public string DirPath { get; set; } = "";
+    public string RelPath { get; set; } = "";
+    public long? SizeBytes { get; set; }
+    public DateTime? Mtime { get; set; }
+    /// <summary>indexed | duplicate | not_dicom | failed</summary>
+    public string Status { get; set; } = "";
+    public string? InstanceUid { get; set; }
+    public string? Error { get; set; }
+    public DateTime? ProcessedAt { get; set; }
+}
+
+/// <summary>
+/// A request to send a patient's prior studies to a destination, created when a
+/// prior-enabled rule first matches a study (trigger_type 'study'), by an HL7 order
+/// ('order'), or manually ('manual'). Processed by PriorRoutingService.
+/// </summary>
+public class PriorRouteRequest
+{
+    public int Id { get; set; }
+    public string TriggerType { get; set; } = "study";
+    /// <summary>Study UID for study/manual triggers; "ORDER:{accession}" for orders. Unique per rule × destination.</summary>
+    public string TriggerKey { get; set; } = "";
+    public string? TriggerStudyUid { get; set; }
+    public string? TriggerAccession { get; set; }
+    public int PatientId { get; set; }
+    public DateOnly? ReferenceDate { get; set; }
+    public int? RuleId { get; set; }
+    public int? DestinationId { get; set; }
+    /// <summary>pending → queued (priors enqueued) | satisfied (all already at the destination) | skipped (safety / none qualify) | failed</summary>
+    public string Status { get; set; } = "pending";
+    public int PriorsSelected { get; set; }
+    public int InstancesQueued { get; set; }
+    public string? Detail { get; set; }
+    public DateTime? CreatedAt { get; set; }
+    public DateTime? ProcessedAt { get; set; }
+    /// <summary>Not processed before this time (orders: scheduled time minus the lead time).</summary>
+    public DateTime? NotBefore { get; set; }
+    /// <summary>Modality of the triggering order (no trigger study exists yet).</summary>
+    public string? TriggerModality { get; set; }
+
+    public Patient? Patient { get; set; }
+    public RoutingRule? Rule { get; set; }
+    public AeDestination? Destination { get; set; }
+    public List<PriorRouteItem> Items { get; set; } = [];
+}
+
+/// <summary>One prior study chosen for a request — the audit of what was sent and why.</summary>
+public class PriorRouteItem
+{
+    public int Id { get; set; }
+    public int RequestId { get; set; }
+    public int Rank { get; set; }
+    public string PriorStudyUid { get; set; } = "";
+    public DateOnly? PriorStudyDate { get; set; }
+    public string? Description { get; set; }
+    public List<string> Modalities { get; set; } = [];
+    public int InstancesQueued { get; set; }
+    public int InstancesAlreadySent { get; set; }
+    /// <summary>direct: queued per instance; remote: study published to the agent; or already_delivered.</summary>
+    public string Action { get; set; } = "";
+}
+
+/// <summary>Every inbound HL7 message, stored before it is acknowledged.</summary>
+public class Hl7MessageLog
+{
+    public long Id { get; set; }
+    public DateTime? ReceivedAt { get; set; }
+    public string Transport { get; set; } = "mllp";
+    public string? RemoteAddress { get; set; }
+    public string? SendingApplication { get; set; }
+    public string? SendingFacility { get; set; }
+    public string? MessageType { get; set; }
+    public string? ControlId { get; set; }
+    /// <summary>received | processed | ignored | duplicate | error</summary>
+    public string Status { get; set; } = "received";
+    public string? AckCode { get; set; }
+    public string? Error { get; set; }
+    public string Raw { get; set; } = "";
+}
+
+/// <summary>An imaging order received from the RIS.</summary>
+public class ImagingOrder
+{
+    public int Id { get; set; }
+    /// <summary>"{sending facility}|{accession, else filler, else placer number}"</summary>
+    public string OrderKey { get; set; } = "";
+    public string? SendingFacility { get; set; }
+    public string? Accession { get; set; }
+    public string? PlacerNumber { get; set; }
+    public string? FillerNumber { get; set; }
+    public string PatientMrn { get; set; } = "";
+    public string PatientIssuer { get; set; } = "";
+    public string? PatientName { get; set; }
+    public DateOnly? BirthDate { get; set; }
+    public string? Sex { get; set; }
+    public int? PatientId { get; set; }
+    public string? ProcedureCode { get; set; }
+    public string? ProcedureDescription { get; set; }
+    public string? Modality { get; set; }
+    public string? OrderingProvider { get; set; }
+    public DateTime? ScheduledAt { get; set; }
+    public string? StudyUid { get; set; }
+    /// <summary>scheduled | in_progress | held | completed | cancelled</summary>
+    public string Status { get; set; } = "scheduled";
+    public string? OrderControl { get; set; }
+    public string? Detail { get; set; }
+    public long? LastMessageId { get; set; }
+    public DateTime? CreatedAt { get; set; }
+    public DateTime? UpdatedAt { get; set; }
+}
+
+/// <summary>Maps a RIS procedure code (exact) or description (regex) to a DICOM modality.</summary>
+public class ProcedureModalityMapping
+{
+    public int Id { get; set; }
+    public string? ProcedureCode { get; set; }
+    public string? DescriptionPattern { get; set; }
+    public string Modality { get; set; } = "";
+    public DateTime? CreatedAt { get; set; }
 }

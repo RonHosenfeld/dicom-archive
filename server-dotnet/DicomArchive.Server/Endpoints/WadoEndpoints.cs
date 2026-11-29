@@ -24,26 +24,15 @@ public static class WadoEndpoints
     }
 
     static async Task<IResult> RetrieveInstance(
-        ArchiveDbContext db, StorageService storage,
-        string studyUid, string seriesUid, string instanceUid)
+        HttpContext ctx, ArchiveDbContext db, StorageService storage, ILogger<Program> logger,
+        string studyUid, string seriesUid, string instanceUid, CancellationToken ct)
     {
-        var inst = await db.Instances
-            .FirstOrDefaultAsync(i => i.InstanceUid == instanceUid);
+        var inst = await db.Instances.AsNoTracking()
+            .FirstOrDefaultAsync(i => i.InstanceUid == instanceUid && i.Status == "stored", ct);
         if (inst is null) return Results.NotFound();
 
-        var path = await storage.FetchToTempAsync(inst.BlobKey);
-        var raw  = await File.ReadAllBytesAsync(path);
-        File.Delete(path);
-
-        const string boundary = "DICOMwebBoundary";
-        var body = System.Text.Encoding.ASCII.GetBytes(
-            $"--{boundary}\r\nContent-Type: application/dicom\r\n\r\n")
-            .Concat(raw)
-            .Concat(System.Text.Encoding.ASCII.GetBytes($"\r\n--{boundary}--\r\n"))
-            .ToArray();
-
-        return Results.Bytes(body,
-            $"multipart/related; type=application/dicom; boundary={boundary}");
+        // Streamed: memory use is constant regardless of object size (DBT can be GBs).
+        return await DicomBlobResults.MultipartAsync(ctx, storage, logger, inst.BlobKey, ct);
     }
 
     static async Task<IResult> Metadata(

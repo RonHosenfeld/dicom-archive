@@ -578,6 +578,50 @@
       </div>
     </div>
 
+    <!-- Prior studies — sent once per study, the first time this rule matches it -->
+    <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:14px;margin-bottom:14px">
+      <div style="font-size:13px;font-weight:600">Prior studies</div>
+      <div style="font-size:11px;color:var(--muted);margin:3px 0 10px">
+        When this rule first matches a new study, also send the patient's most recent prior studies
+        to the same destinations (after current exams). Leave the count empty for no priors.
+      </div>
+      <div class="form-row">
+        <div class="form-group" style="margin:0">
+          <label>Number of priors</label>
+          <input type="number" id="rulePriorCount" min="0" max="20" placeholder="e.g. 5">
+        </div>
+        <div class="form-group" style="margin:0">
+          <label>Prior modalities</label>
+          <input type="text" id="rulePriorModalities" placeholder="e.g. MG,US" style="text-transform:uppercase">
+          <div class="form-hint">Comma-separated. Empty = the rule's modality.</div>
+        </div>
+      </div>
+      <div class="form-row" style="margin-top:12px">
+        <div class="form-group" style="margin:0">
+          <label>Look back (years)</label>
+          <input type="number" id="rulePriorMaxAge" min="0" max="100" placeholder="e.g. 10">
+        </div>
+        <div class="form-group" style="margin:0">
+          <label>Prior description pattern <span class="text-muted" style="font-weight:400;text-transform:none">(regex)</span></label>
+          <input type="text" id="rulePriorDescPattern" placeholder="e.g. MAMMO|BREAST">
+          <div class="form-hint">Excludes unrelated priors, e.g. abdominal ultrasound</div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2" style="justify-content:space-between;margin-top:12px">
+        <div>
+          <div style="font-size:12px;font-weight:600">Also send priors when an HL7 order arrives</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:2px">
+            Priors are sent before the exam is acquired (scheduled time minus the lead time).
+            Uses Modality, Study Description pattern (procedure) and Referring pattern (ordering provider).
+          </div>
+        </div>
+        <label class="toggle" style="flex-shrink:0">
+          <input type="checkbox" id="rulePriorOnOrder">
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
+    </div>
+
     <!-- Auto-route toggle — prominent, with explanation -->
     <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:14px;margin-bottom:14px">
       <div class="flex items-center gap-2" style="justify-content:space-between">
@@ -1460,6 +1504,7 @@ async function loadRules() {
     if (r.match_body_part)            chips.push(`Body: ${r.match_body_part}`);
     if (r.match_description_pattern)  chips.push(`Desc: /${r.match_description_pattern}/`);
     if (r.match_referring_pattern)    chips.push(`Ref: /${r.match_referring_pattern}/`);
+    if (r.prior_count)                chips.push(`Priors: ${r.prior_count} ${(r.prior_modalities || [r.match_modality || 'same']).join('/')}${r.prior_max_age_years ? ' ≤' + r.prior_max_age_years + 'y' : ''}${r.on_order ? ' · on order' : ''}`);
 
     // destinations is a JSON array from the DB aggregation
     const dests = typeof r.destinations === 'string' ? JSON.parse(r.destinations) : (r.destinations || []);
@@ -1578,15 +1623,22 @@ function openRuleModal(id = null) {
     document.getElementById('ruleReferringPattern').value = r.match_referring_pattern || '';
     document.getElementById('ruleOnReceive').checked      = r.on_receive;
     document.getElementById('ruleEnabled').checked        = r.enabled;
+    document.getElementById('rulePriorCount').value       = r.prior_count || '';
+    document.getElementById('rulePriorModalities').value  = (r.prior_modalities || []).join(',');
+    document.getElementById('rulePriorMaxAge').value      = r.prior_max_age_years || '';
+    document.getElementById('rulePriorDescPattern').value = r.prior_description_pattern || '';
+    document.getElementById('rulePriorOnOrder').checked   = !!r.on_order;
     document.getElementById('ruleDesc').value             = r.description || '';
     populateAgentDropdown(r.match_receiving_ae || '');
   } else {
     renderRuleDestList([]);
-    ['ruleName','ruleModality','ruleAE','ruleBodyPart','ruleDesc','ruleDescPattern','ruleReferringPattern'].forEach(i => document.getElementById(i).value = '');
+    ['ruleName','ruleModality','ruleAE','ruleBodyPart','ruleDesc','ruleDescPattern','ruleReferringPattern',
+     'rulePriorCount','rulePriorModalities','rulePriorMaxAge','rulePriorDescPattern'].forEach(i => document.getElementById(i).value = '');
     populateAgentDropdown('');
     document.getElementById('rulePriority').value    = '100';
     document.getElementById('ruleOnReceive').checked = false;
     document.getElementById('ruleEnabled').checked   = true;
+    document.getElementById('rulePriorOnOrder').checked = false;
   }
   openModal('ruleModal');
 }
@@ -1607,6 +1659,11 @@ async function saveRule() {
     match_referring_pattern:    document.getElementById('ruleReferringPattern').value.trim() || null,
     on_receive:      document.getElementById('ruleOnReceive').checked,
     description:     document.getElementById('ruleDesc').value.trim() || null,
+    prior_count:               parseInt(document.getElementById('rulePriorCount').value) || null,
+    prior_modalities:          document.getElementById('rulePriorModalities').value.split(',').map(m => m.trim().toUpperCase()).filter(Boolean),
+    prior_max_age_years:       parseInt(document.getElementById('rulePriorMaxAge').value) || null,
+    prior_description_pattern: document.getElementById('rulePriorDescPattern').value.trim() || null,
+    on_order:                  document.getElementById('rulePriorOnOrder').checked,
   };
   if (!body.name) return toast('Rule name is required', 'error');
   try {
@@ -1692,7 +1749,7 @@ async function loadRouteLog(filters = {}) {
   else { empty.classList.add('hidden'); wrap.classList.remove('hidden'); }
 
   // Show/hide resend all failed button
-  const hasF = log.some(r => r.status === 'failed');
+  const hasF = log.some(r => (r.status === 'failed' || r.status === 'dead'));
   const raBtn = document.getElementById('resendAllBtn');
   if (raBtn) raBtn.classList.toggle('hidden', !hasF);
 
@@ -1708,7 +1765,7 @@ async function loadRouteLog(filters = {}) {
     const identifier = isRemote
       ? `<span title="${esc(r.study_uid||'')}">${esc((r.study_uid||'—').slice(-12))}${r.remote_agent_ae ? ' → '+esc(r.remote_agent_ae) : ''}</span>`
       : `<span class="truncate" title="${esc(r.instance_uid||'')}" style="max-width:160px">${esc(r.instance_uid||'—')}</span>`;
-    const resendBtn = (!isRemote && r.status === 'failed') ? `<button class="btn btn-sm btn-amber" onclick="resendRoute(${r.id})">↻</button>` : '';
+    const resendBtn = (!isRemote && (r.status === 'failed' || r.status === 'dead')) ? `<button class="btn btn-sm btn-amber" onclick="resendRoute(${r.id})">↻</button>` : '';
     return `<tr>
       <td class="font-mono">${fmtTime(r.queued_at)}</td>
       <td>${modeBadge}</td>
@@ -1771,7 +1828,7 @@ function closeModal(e) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function statusBadge(s) {
-  const map = { success:'green', delivered:'green', failed:'red', queued:'amber', sending:'blue', published:'purple', claimed:'amber', publishing:'blue' };
+  const map = { success:'green', delivered:'green', failed:'red', dead:'red', waiting:'muted', superseded:'muted', queued:'amber', sending:'blue', published:'purple', claimed:'amber', publishing:'blue' };
   return `<span class="badge badge-${map[s]||'muted'}">${s||'—'}</span>`;
 }
 function fmtTime(iso) {

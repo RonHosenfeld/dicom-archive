@@ -20,7 +20,7 @@ Modality/PACS ──C-STORE──▶ Ingest Agent (Python, :11112)
 
 - **agent/** — Python DICOM C-STORE SCP. Receives images, validates pixel data, computes SHA-256, stores to blob backend, indexes in Postgres, registers with server, sends 60s heartbeats, notifies routing engine.
 - **server-dotnet/** — .NET 10 minimal API server (primary). REST API, WADO-RS, web UI, routing engine with background queue processor (30s interval), C-STORE SCU for forwarding.
-- **server/** — Legacy Python FastAPI server (maintained for reference).
+- **server/** — Legacy Python FastAPI server (reference only; Compose deploys server-dotnet).
 - **aspire/DicomArchive.AppHost/** — .NET Aspire orchestration (Postgres, server, agent).
 - **aspire/DicomArchive.ServiceDefaults/** — Shared Aspire config (OpenTelemetry, health checks, service discovery).
 
@@ -29,7 +29,8 @@ Modality/PACS ──C-STORE──▶ Ingest Agent (Python, :11112)
 ### Docker Compose (recommended)
 ```bash
 cp agent/.env.example agent/.env
-mkdir -p data/received data/quarantine
+mkdir -p data/received data/staging data/quarantine
+sudo chown 1654:1654 data/received   # .NET server runs as uid 1654
 docker compose up -d
 docker compose logs -f
 ```
@@ -44,6 +45,11 @@ dotnet run --project aspire/DicomArchive.AppHost
 ```bash
 dotnet build DicomArchive.slnx
 dotnet run --project server-dotnet/DicomArchive.Server
+```
+
+### Tests
+```bash
+dotnet test tests/DicomArchive.Server.Tests   # HL7 parser, order extraction, order rules
 ```
 
 ### Rebuild after changes

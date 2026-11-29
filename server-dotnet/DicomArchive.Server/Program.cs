@@ -38,9 +38,18 @@ builder.Services.AddAuthorizationBuilder()
               .AddAuthenticationSchemes(ApiKeyAuthHandler.SchemeName));
 
 // ── Application services ──────────────────────────────────────────────────────
+builder.Services.AddSingleton(RoutingOptions.FromConfiguration(builder.Configuration));
+builder.Services.AddSingleton<RoutingQueueSignal>();
 builder.Services.AddScoped<RouterService>();
+builder.Services.AddScoped<PriorRoutingService>();
+builder.Services.AddSingleton(DicomArchive.Server.Services.Hl7.Hl7Options.FromConfiguration(builder.Configuration));
+builder.Services.AddScoped<DicomArchive.Server.Services.Hl7.Hl7OrderService>();
+builder.Services.AddHostedService<DicomArchive.Server.Services.Hl7.MllpListenerService>();
+builder.Services.AddSingleton<StorageVolumeRegistry>();
 builder.Services.AddScoped<StorageService>();
 builder.Services.AddHostedService<QueueProcessorService>();
+builder.Services.AddHostedService<DicomArchive.Server.Services.Import.ImportService>();
+builder.Services.AddHealthChecks().AddCheck<StorageHealthCheck>("storage");
 builder.Services.AddHttpClient();
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
 builder.Services.ConfigureHttpJsonOptions(o =>
@@ -56,7 +65,10 @@ var app = builder.Build();
 app.UseCors();
 app.UseDefaultFiles();
 app.UseStaticFiles();   // serves wwwroot/index.html
-app.MapDefaultEndpoints(); // Aspire health + liveness probes
+app.MapDefaultEndpoints(); // Aspire health + liveness probes (Development only)
+// Container / load-balancer readiness in every environment: database reachable and
+// storage writable. Returns only Healthy/Unhealthy, no details.
+app.MapHealthChecks("/healthz");
 app.UseAuthentication();
 app.UseAuthorization();
 
@@ -79,5 +91,8 @@ WadoEndpoints.Map(app);
 DicomHeaderEndpoints.Map(app);
 MetricsEndpoints.Map(app);
 TestPacsEndpoints.Map(app);
+ImportEndpoints.Map(app);
+PriorEndpoints.Map(app);
+Hl7Endpoints.Map(app);
 
 app.Run();
