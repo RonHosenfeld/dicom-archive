@@ -154,8 +154,8 @@ The primary agent (`ARCHIVE_SCP`) receives images and uploads them to the server
 ### Starting the environment
 
 ```bash
-# Requires .NET 10 SDK + Aspire workload
-dotnet run --project aspire/DicomArchive.AppHost
+# Requires .NET 10 SDK, Docker, and the Aspire 17 CLI (dotnet tool install -g aspire.cli)
+aspire run --apphost aspire/DicomArchive.AppHost
 ```
 
 The Aspire dashboard opens automatically and shows all services. Wait for everything to reach a healthy/running state before testing.
@@ -169,7 +169,7 @@ This walkthrough verifies that images sent to the primary agent are fanned out t
 ### 1. Start the environment
 
 ```bash
-dotnet run --project aspire/DicomArchive.AppHost
+aspire run --apphost aspire/DicomArchive.AppHost
 ```
 
 ### 2. Verify all agents registered
