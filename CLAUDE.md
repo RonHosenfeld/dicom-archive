@@ -37,8 +37,8 @@ docker compose logs -f
 
 ### .NET Aspire
 ```bash
-# Requires .NET 10 SDK + Aspire workload
-dotnet run --project aspire/DicomArchive.AppHost
+# Requires .NET 10 SDK, Docker, and the Aspire 17 CLI (dotnet tool install -g aspire.cli)
+aspire run --apphost aspire/DicomArchive.AppHost
 ```
 
 ### .NET Server only
