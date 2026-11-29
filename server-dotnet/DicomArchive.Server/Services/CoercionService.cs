@@ -27,6 +27,12 @@ public static class CoercionService
         foreach (var tag in CoercedTags)
         {
             var value = dataset.GetSingleValueOrDefault(tag, "");
+
+            // Nothing to coerce: don't invent a prefix-only value (e.g. "X_") for an
+            // absent or empty AccessionNumber/PatientID, and don't add a missing tag.
+            if (string.IsNullOrWhiteSpace(value))
+                continue;
+
             var newValue = action switch
             {
                 "add"    => value.StartsWith(prefix, StringComparison.Ordinal) ? value : prefix + value,
