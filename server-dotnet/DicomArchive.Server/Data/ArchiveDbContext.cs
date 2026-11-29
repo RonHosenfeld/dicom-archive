@@ -6,6 +6,15 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
 {
     public DbSet<Patient> Patients => Set<Patient>();
     public DbSet<Exam> Exams => Set<Exam>();
+    public DbSet<PatientIdentityConflict> IdentityConflicts => Set<PatientIdentityConflict>();
+    public DbSet<StorageVolume> StorageVolumes => Set<StorageVolume>();
+    public DbSet<ImportJob> ImportJobs => Set<ImportJob>();
+    public DbSet<ImportFile> ImportFiles => Set<ImportFile>();
+    public DbSet<PriorRouteRequest> PriorRouteRequests => Set<PriorRouteRequest>();
+    public DbSet<PriorRouteItem> PriorRouteItems => Set<PriorRouteItem>();
+    public DbSet<Hl7MessageLog> Hl7Messages => Set<Hl7MessageLog>();
+    public DbSet<ImagingOrder> Orders => Set<ImagingOrder>();
+    public DbSet<ProcedureModalityMapping> ProcedureModalityMap => Set<ProcedureModalityMapping>();
     public DbSet<Series> Series => Set<Series>();
     public DbSet<Instance> Instances => Set<Instance>();
     public DbSet<AeDestination> AeDestinations => Set<AeDestination>();
@@ -23,6 +32,8 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.ToTable("patients");
             e.Property(p => p.Id).HasColumnName("id");
             e.Property(p => p.PatientId).HasColumnName("patient_id");
+            e.Property(p => p.Issuer).HasColumnName("issuer");
+            e.Property(p => p.IdMissing).HasColumnName("id_missing");
             e.Property(p => p.Name).HasColumnName("name");
             e.Property(p => p.BirthDate).HasColumnName("birth_date");
             e.Property(p => p.Sex).HasColumnName("sex");
@@ -41,6 +52,7 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(x => x.Accession).HasColumnName("accession");
             e.Property(x => x.Description).HasColumnName("description");
             e.Property(x => x.Modality).HasColumnName("modality");
+            e.Property(x => x.Modalities).HasColumnName("modalities");
             e.Property(x => x.ReferringPhysician).HasColumnName("referring_physician");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.HasOne(x => x.Patient).WithMany(p => p.Exams).HasForeignKey(x => x.PatientId);
@@ -57,6 +69,7 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(s => s.SeriesDate).HasColumnName("series_date");
             e.Property(s => s.BodyPart).HasColumnName("body_part");
             e.Property(s => s.Description).HasColumnName("description");
+            e.Property(s => s.Modality).HasColumnName("modality");
             e.Property(s => s.Laterality).HasColumnName("laterality");
             e.Property(s => s.ViewPosition).HasColumnName("view_position");
             e.Property(s => s.CreatedAt).HasColumnName("created_at");
@@ -117,6 +130,11 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(r => r.MatchDescriptionPattern).HasColumnName("match_description_pattern");
             e.Property(r => r.MatchReferringPattern).HasColumnName("match_referring_pattern");
             e.Property(r => r.OnReceive).HasColumnName("on_receive");
+            e.Property(r => r.OnOrder).HasColumnName("on_order");
+            e.Property(r => r.PriorCount).HasColumnName("prior_count");
+            e.Property(r => r.PriorModalities).HasColumnName("prior_modalities");
+            e.Property(r => r.PriorMaxAgeYears).HasColumnName("prior_max_age_years");
+            e.Property(r => r.PriorDescriptionPattern).HasColumnName("prior_description_pattern");
             e.Property(r => r.Description).HasColumnName("description");
             e.Property(r => r.CreatedAt).HasColumnName("created_at");
             e.Property(r => r.UpdatedAt).HasColumnName("updated_at");
@@ -146,6 +164,9 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(rl => rl.LastError).HasColumnName("last_error");
             e.Property(rl => rl.QueuedAt).HasColumnName("queued_at");
             e.Property(rl => rl.SentAt).HasColumnName("sent_at");
+            e.Property(rl => rl.NextAttemptAt).HasColumnName("next_attempt_at");
+            e.Property(rl => rl.ClaimedAt).HasColumnName("claimed_at");
+            e.Property(rl => rl.Priority).HasColumnName("priority");
             e.HasOne(rl => rl.Instance).WithMany().HasForeignKey(rl => rl.InstanceId);
             e.HasOne(rl => rl.Rule).WithMany().HasForeignKey(rl => rl.RuleId);
             e.HasOne(rl => rl.Destination).WithMany().HasForeignKey(rl => rl.DestinationId);
@@ -168,8 +189,174 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(r => r.PublishedAt).HasColumnName("published_at");
             e.Property(r => r.ClaimedAt).HasColumnName("claimed_at");
             e.Property(r => r.CompletedAt).HasColumnName("completed_at");
+            e.Property(r => r.LastInstanceAt).HasColumnName("last_instance_at");
+            e.Property(r => r.ResendAfterAck).HasColumnName("resend_after_ack");
             e.HasOne(r => r.Rule).WithMany().HasForeignKey(r => r.RuleId);
             e.HasOne(r => r.Destination).WithMany().HasForeignKey(r => r.DestinationId);
+        });
+
+        // ── patient_identity_conflicts ──
+        modelBuilder.Entity<PatientIdentityConflict>(e =>
+        {
+            e.ToTable("patient_identity_conflicts");
+            e.Property(c => c.Id).HasColumnName("id");
+            e.Property(c => c.PatientId).HasColumnName("patient_id");
+            e.Property(c => c.StudyUid).HasColumnName("study_uid");
+            e.Property(c => c.InstanceUid).HasColumnName("instance_uid");
+            e.Property(c => c.Field).HasColumnName("field");
+            e.Property(c => c.ExistingValue).HasColumnName("existing_value");
+            e.Property(c => c.IncomingValue).HasColumnName("incoming_value");
+            e.Property(c => c.SendingAe).HasColumnName("sending_ae");
+            e.Property(c => c.DetectedAt).HasColumnName("detected_at");
+            e.Property(c => c.Resolved).HasColumnName("resolved");
+            e.HasOne(c => c.Patient).WithMany().HasForeignKey(c => c.PatientId);
+        });
+
+        // ── storage_volumes / import_jobs / import_files ──
+        modelBuilder.Entity<StorageVolume>(e =>
+        {
+            e.ToTable("storage_volumes");
+            e.Property(v => v.Id).HasColumnName("id");
+            e.Property(v => v.Name).HasColumnName("name");
+            e.Property(v => v.RootPath).HasColumnName("root_path");
+            e.Property(v => v.Description).HasColumnName("description");
+            e.Property(v => v.CreatedAt).HasColumnName("created_at");
+        });
+        modelBuilder.Entity<ImportJob>(e =>
+        {
+            e.ToTable("import_jobs");
+            e.Property(j => j.Id).HasColumnName("id");
+            e.Property(j => j.VolumeId).HasColumnName("volume_id");
+            e.Property(j => j.SubPath).HasColumnName("sub_path");
+            e.Property(j => j.DefaultIssuer).HasColumnName("default_issuer");
+            e.Property(j => j.ComputeSha256).HasColumnName("compute_sha256");
+            e.Property(j => j.Workers).HasColumnName("workers");
+            e.Property(j => j.Status).HasColumnName("status");
+            e.Property(j => j.FilesSeen).HasColumnName("files_seen");
+            e.Property(j => j.FilesSkipped).HasColumnName("files_skipped");
+            e.Property(j => j.FilesIndexed).HasColumnName("files_indexed");
+            e.Property(j => j.FilesDuplicate).HasColumnName("files_duplicate");
+            e.Property(j => j.FilesNotDicom).HasColumnName("files_not_dicom");
+            e.Property(j => j.FilesFailed).HasColumnName("files_failed");
+            e.Property(j => j.BytesIndexed).HasColumnName("bytes_indexed");
+            e.Property(j => j.CurrentPath).HasColumnName("current_path");
+            e.Property(j => j.LastError).HasColumnName("last_error");
+            e.Property(j => j.CreatedAt).HasColumnName("created_at");
+            e.Property(j => j.StartedAt).HasColumnName("started_at");
+            e.Property(j => j.FinishedAt).HasColumnName("finished_at");
+            e.Property(j => j.UpdatedAt).HasColumnName("updated_at");
+            e.HasOne(j => j.Volume).WithMany().HasForeignKey(j => j.VolumeId);
+        });
+        modelBuilder.Entity<ImportFile>(e =>
+        {
+            e.ToTable("import_files");
+            e.Property(f => f.Id).HasColumnName("id");
+            e.Property(f => f.VolumeId).HasColumnName("volume_id");
+            e.Property(f => f.JobId).HasColumnName("job_id");
+            e.Property(f => f.DirPath).HasColumnName("dir_path");
+            e.Property(f => f.RelPath).HasColumnName("rel_path");
+            e.Property(f => f.SizeBytes).HasColumnName("size_bytes");
+            e.Property(f => f.Mtime).HasColumnName("mtime");
+            e.Property(f => f.Status).HasColumnName("status");
+            e.Property(f => f.InstanceUid).HasColumnName("instance_uid");
+            e.Property(f => f.Error).HasColumnName("error");
+            e.Property(f => f.ProcessedAt).HasColumnName("processed_at");
+        });
+
+        // ── prior_route_requests / prior_route_items ──
+        modelBuilder.Entity<PriorRouteRequest>(e =>
+        {
+            e.ToTable("prior_route_requests");
+            e.Property(r => r.Id).HasColumnName("id");
+            e.Property(r => r.TriggerType).HasColumnName("trigger_type");
+            e.Property(r => r.TriggerKey).HasColumnName("trigger_key");
+            e.Property(r => r.TriggerStudyUid).HasColumnName("trigger_study_uid");
+            e.Property(r => r.TriggerAccession).HasColumnName("trigger_accession");
+            e.Property(r => r.PatientId).HasColumnName("patient_id");
+            e.Property(r => r.ReferenceDate).HasColumnName("reference_date");
+            e.Property(r => r.RuleId).HasColumnName("rule_id");
+            e.Property(r => r.DestinationId).HasColumnName("destination_id");
+            e.Property(r => r.Status).HasColumnName("status");
+            e.Property(r => r.PriorsSelected).HasColumnName("priors_selected");
+            e.Property(r => r.InstancesQueued).HasColumnName("instances_queued");
+            e.Property(r => r.Detail).HasColumnName("detail");
+            e.Property(r => r.CreatedAt).HasColumnName("created_at");
+            e.Property(r => r.ProcessedAt).HasColumnName("processed_at");
+            e.Property(r => r.NotBefore).HasColumnName("not_before");
+            e.Property(r => r.TriggerModality).HasColumnName("trigger_modality");
+            e.HasOne(r => r.Patient).WithMany().HasForeignKey(r => r.PatientId);
+            e.HasOne(r => r.Rule).WithMany().HasForeignKey(r => r.RuleId);
+            e.HasOne(r => r.Destination).WithMany().HasForeignKey(r => r.DestinationId);
+            e.HasMany(r => r.Items).WithOne().HasForeignKey(i => i.RequestId);
+        });
+        modelBuilder.Entity<PriorRouteItem>(e =>
+        {
+            e.ToTable("prior_route_items");
+            e.Property(i => i.Id).HasColumnName("id");
+            e.Property(i => i.RequestId).HasColumnName("request_id");
+            e.Property(i => i.Rank).HasColumnName("rank");
+            e.Property(i => i.PriorStudyUid).HasColumnName("prior_study_uid");
+            e.Property(i => i.PriorStudyDate).HasColumnName("prior_study_date");
+            e.Property(i => i.Description).HasColumnName("description");
+            e.Property(i => i.Modalities).HasColumnName("modalities");
+            e.Property(i => i.InstancesQueued).HasColumnName("instances_queued");
+            e.Property(i => i.InstancesAlreadySent).HasColumnName("instances_already_sent");
+            e.Property(i => i.Action).HasColumnName("action");
+        });
+
+        // ── HL7: messages / orders / procedure map ──
+        modelBuilder.Entity<Hl7MessageLog>(e =>
+        {
+            e.ToTable("hl7_messages");
+            e.Property(m => m.Id).HasColumnName("id");
+            e.Property(m => m.ReceivedAt).HasColumnName("received_at");
+            e.Property(m => m.Transport).HasColumnName("transport");
+            e.Property(m => m.RemoteAddress).HasColumnName("remote_address");
+            e.Property(m => m.SendingApplication).HasColumnName("sending_application");
+            e.Property(m => m.SendingFacility).HasColumnName("sending_facility");
+            e.Property(m => m.MessageType).HasColumnName("message_type");
+            e.Property(m => m.ControlId).HasColumnName("control_id");
+            e.Property(m => m.Status).HasColumnName("status");
+            e.Property(m => m.AckCode).HasColumnName("ack_code");
+            e.Property(m => m.Error).HasColumnName("error");
+            e.Property(m => m.Raw).HasColumnName("raw");
+        });
+        modelBuilder.Entity<ImagingOrder>(e =>
+        {
+            e.ToTable("orders");
+            e.Property(o => o.Id).HasColumnName("id");
+            e.Property(o => o.OrderKey).HasColumnName("order_key");
+            e.Property(o => o.SendingFacility).HasColumnName("sending_facility");
+            e.Property(o => o.Accession).HasColumnName("accession");
+            e.Property(o => o.PlacerNumber).HasColumnName("placer_number");
+            e.Property(o => o.FillerNumber).HasColumnName("filler_number");
+            e.Property(o => o.PatientMrn).HasColumnName("patient_mrn");
+            e.Property(o => o.PatientIssuer).HasColumnName("patient_issuer");
+            e.Property(o => o.PatientName).HasColumnName("patient_name");
+            e.Property(o => o.BirthDate).HasColumnName("birth_date");
+            e.Property(o => o.Sex).HasColumnName("sex");
+            e.Property(o => o.PatientId).HasColumnName("patient_id");
+            e.Property(o => o.ProcedureCode).HasColumnName("procedure_code");
+            e.Property(o => o.ProcedureDescription).HasColumnName("procedure_description");
+            e.Property(o => o.Modality).HasColumnName("modality");
+            e.Property(o => o.OrderingProvider).HasColumnName("ordering_provider");
+            e.Property(o => o.ScheduledAt).HasColumnName("scheduled_at");
+            e.Property(o => o.StudyUid).HasColumnName("study_uid");
+            e.Property(o => o.Status).HasColumnName("status");
+            e.Property(o => o.OrderControl).HasColumnName("order_control");
+            e.Property(o => o.Detail).HasColumnName("detail");
+            e.Property(o => o.LastMessageId).HasColumnName("last_message_id");
+            e.Property(o => o.CreatedAt).HasColumnName("created_at");
+            e.Property(o => o.UpdatedAt).HasColumnName("updated_at");
+        });
+        modelBuilder.Entity<ProcedureModalityMapping>(e =>
+        {
+            e.ToTable("procedure_modality_map");
+            e.Property(m => m.Id).HasColumnName("id");
+            e.Property(m => m.ProcedureCode).HasColumnName("procedure_code");
+            e.Property(m => m.DescriptionPattern).HasColumnName("description_pattern");
+            e.Property(m => m.Modality).HasColumnName("modality");
+            e.Property(m => m.CreatedAt).HasColumnName("created_at");
         });
 
         // ── agents ──
@@ -187,6 +374,8 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(a => a.LastSeen).HasColumnName("last_seen");
             e.Property(a => a.InstancesReceived).HasColumnName("instances_received");
             e.Property(a => a.ListenPort).HasColumnName("listen_port");
+            e.Property(a => a.StagingBacklog).HasColumnName("staging_backlog");
+            e.Property(a => a.StagingOldestSeconds).HasColumnName("staging_oldest_seconds");
         });
     }
 }

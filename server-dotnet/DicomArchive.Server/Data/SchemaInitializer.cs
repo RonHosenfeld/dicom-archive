@@ -13,11 +13,12 @@ public static class SchemaInitializer
         CREATE TABLE IF NOT EXISTS patients (
             id          SERIAL PRIMARY KEY,
             patient_id  TEXT NOT NULL,
+            issuer      TEXT NOT NULL DEFAULT '',
+            id_missing  BOOLEAN NOT NULL DEFAULT FALSE,
             name        TEXT,
             birth_date  DATE,
             sex         CHAR(1),
-            created_at  TIMESTAMPTZ DEFAULT NOW(),
-            UNIQUE (patient_id)
+            created_at  TIMESTAMPTZ DEFAULT NOW()
         );
 
         CREATE TABLE IF NOT EXISTS exams (
@@ -201,6 +202,216 @@ public static class SchemaInitializer
           END IF;
         END $$;
 
+        -- ── Patient identity: (patient_id, issuer) replaces patient_id-only uniqueness ──
+        ALTER TABLE patients ADD COLUMN IF NOT EXISTS issuer TEXT NOT NULL DEFAULT '';
+        ALTER TABLE patients ADD COLUMN IF NOT EXISTS id_missing BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE patients DROP CONSTRAINT IF EXISTS patients_patient_id_key;
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_patients_identity ON patients(patient_id, issuer);
+
+        -- Split the legacy catch-all "UNKNOWN" patient: one placeholder patient per study.
+        INSERT INTO patients (patient_id, issuer, id_missing, created_at)
+        SELECT 'UNKNOWN', 'urn:missing-patient-id:' || e.study_uid, TRUE, NOW()
+        FROM exams e JOIN patients p ON p.id = e.patient_id
+        WHERE p.patient_id IN ('UNKNOWN', '') AND p.issuer = ''
+        ON CONFLICT (patient_id, issuer) DO NOTHING;
+        UPDATE exams e SET patient_id = np.id
+        FROM patients p, patients np
+        WHERE p.id = e.patient_id AND p.patient_id IN ('UNKNOWN', '') AND p.issuer = ''
+          AND np.patient_id = 'UNKNOWN' AND np.issuer = 'urn:missing-patient-id:' || e.study_uid;
+        DELETE FROM patients p
+        WHERE p.patient_id IN ('UNKNOWN', '') AND p.issuer = ''
+          AND NOT EXISTS (SELECT 1 FROM exams e WHERE e.patient_id = p.id);
+
+        CREATE TABLE IF NOT EXISTS patient_identity_conflicts (
+            id             SERIAL PRIMARY KEY,
+            patient_id     INTEGER REFERENCES patients(id) ON DELETE CASCADE,
+            study_uid      TEXT NOT NULL,
+            instance_uid   TEXT,
+            field          TEXT NOT NULL,
+            existing_value TEXT,
+            incoming_value TEXT,
+            sending_ae     TEXT,
+            detected_at    TIMESTAMPTZ DEFAULT NOW(),
+            resolved       BOOLEAN NOT NULL DEFAULT FALSE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_identity_conflict
+            ON patient_identity_conflicts(patient_id, study_uid, field);
+        CREATE INDEX IF NOT EXISTS idx_identity_conflicts_open
+            ON patient_identity_conflicts(patient_id) WHERE NOT resolved;
+
+        -- ── Modalities: per-series modality + every modality in the study ──
+        ALTER TABLE series ADD COLUMN IF NOT EXISTS modality TEXT;
+        ALTER TABLE exams ADD COLUMN IF NOT EXISTS modalities TEXT[] NOT NULL DEFAULT ARRAY[]::text[];
+        UPDATE exams SET modalities = ARRAY[modality]
+        WHERE cardinality(modalities) = 0 AND COALESCE(modality, '') <> '';
+        CREATE INDEX IF NOT EXISTS idx_exams_modalities ON exams USING gin (modalities);
+
+        -- Prior lookup: a patient's studies newest-first
+        CREATE INDEX IF NOT EXISTS idx_exams_patient_date ON exams(patient_id, study_date DESC);
+
+        -- ── In-place catalog of pre-existing DICOM trees (bulk import) ──
+        CREATE TABLE IF NOT EXISTS storage_volumes (
+            id          SERIAL PRIMARY KEY,
+            name        TEXT NOT NULL UNIQUE,
+            root_path   TEXT NOT NULL,
+            description TEXT,
+            created_at  TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS import_jobs (
+            id              SERIAL PRIMARY KEY,
+            volume_id       INTEGER NOT NULL REFERENCES storage_volumes(id) ON DELETE CASCADE,
+            sub_path        TEXT NOT NULL DEFAULT '',
+            default_issuer  TEXT NOT NULL DEFAULT '',
+            compute_sha256  BOOLEAN NOT NULL DEFAULT FALSE,
+            workers         INTEGER NOT NULL DEFAULT 8,
+            status          TEXT NOT NULL DEFAULT 'queued',
+            files_seen      BIGINT NOT NULL DEFAULT 0,
+            files_skipped   BIGINT NOT NULL DEFAULT 0,
+            files_indexed   BIGINT NOT NULL DEFAULT 0,
+            files_duplicate BIGINT NOT NULL DEFAULT 0,
+            files_not_dicom BIGINT NOT NULL DEFAULT 0,
+            files_failed    BIGINT NOT NULL DEFAULT 0,
+            bytes_indexed   BIGINT NOT NULL DEFAULT 0,
+            current_path    TEXT,
+            last_error      TEXT,
+            created_at      TIMESTAMPTZ DEFAULT NOW(),
+            started_at      TIMESTAMPTZ,
+            finished_at     TIMESTAMPTZ,
+            updated_at      TIMESTAMPTZ
+        );
+        CREATE TABLE IF NOT EXISTS import_files (
+            id           BIGSERIAL PRIMARY KEY,
+            volume_id    INTEGER NOT NULL REFERENCES storage_volumes(id) ON DELETE CASCADE,
+            job_id       INTEGER REFERENCES import_jobs(id) ON DELETE SET NULL,
+            dir_path     TEXT NOT NULL,
+            rel_path     TEXT NOT NULL,
+            size_bytes   BIGINT,
+            mtime        TIMESTAMPTZ,
+            status       TEXT NOT NULL,
+            instance_uid TEXT,
+            error        TEXT,
+            processed_at TIMESTAMPTZ DEFAULT NOW(),
+            UNIQUE (volume_id, rel_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_import_files_dir ON import_files(volume_id, dir_path);
+        CREATE INDEX IF NOT EXISTS idx_import_files_job_status ON import_files(job_id, status);
+
+        -- ── Prior routing ──
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS prior_count INTEGER;
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS prior_modalities TEXT[];
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS prior_max_age_years INTEGER;
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS prior_description_pattern TEXT;
+
+        -- First time a rule × destination matched a study: drives study-level actions
+        -- (companion-object catch-up, prior requests) exactly once per study.
+        CREATE TABLE IF NOT EXISTS study_rule_matches (
+            study_uid      TEXT NOT NULL,
+            rule_id        INTEGER NOT NULL REFERENCES routing_rules(id) ON DELETE CASCADE,
+            destination_id INTEGER NOT NULL REFERENCES ae_destinations(id) ON DELETE CASCADE,
+            matched_at     TIMESTAMPTZ DEFAULT NOW(),
+            PRIMARY KEY (study_uid, rule_id, destination_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS prior_route_requests (
+            id                SERIAL PRIMARY KEY,
+            trigger_type      TEXT NOT NULL,
+            trigger_key       TEXT NOT NULL,
+            trigger_study_uid TEXT,
+            trigger_accession TEXT,
+            patient_id        INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+            reference_date    DATE,
+            rule_id           INTEGER REFERENCES routing_rules(id) ON DELETE SET NULL,
+            destination_id    INTEGER REFERENCES ae_destinations(id) ON DELETE SET NULL,
+            status            TEXT NOT NULL DEFAULT 'pending',
+            priors_selected   INTEGER NOT NULL DEFAULT 0,
+            instances_queued  INTEGER NOT NULL DEFAULT 0,
+            detail            TEXT,
+            created_at        TIMESTAMPTZ DEFAULT NOW(),
+            processed_at      TIMESTAMPTZ
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_prior_route_request
+            ON prior_route_requests(trigger_key, rule_id, destination_id);
+        CREATE INDEX IF NOT EXISTS idx_prior_route_requests_pending
+            ON prior_route_requests(created_at) WHERE status = 'pending';
+
+        CREATE TABLE IF NOT EXISTS prior_route_items (
+            id                     SERIAL PRIMARY KEY,
+            request_id             INTEGER NOT NULL REFERENCES prior_route_requests(id) ON DELETE CASCADE,
+            rank                   INTEGER NOT NULL,
+            prior_study_uid        TEXT NOT NULL,
+            prior_study_date       DATE,
+            description            TEXT,
+            modalities             TEXT[] NOT NULL DEFAULT ARRAY[]::text[],
+            instances_queued       INTEGER NOT NULL DEFAULT 0,
+            instances_already_sent INTEGER NOT NULL DEFAULT 0,
+            action                 TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_prior_route_items_request ON prior_route_items(request_id);
+
+        -- ── HL7 order interface ──
+        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS on_order BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE prior_route_requests ADD COLUMN IF NOT EXISTS not_before TIMESTAMPTZ;
+        ALTER TABLE prior_route_requests ADD COLUMN IF NOT EXISTS trigger_modality TEXT;
+
+        CREATE TABLE IF NOT EXISTS hl7_messages (
+            id                  BIGSERIAL PRIMARY KEY,
+            received_at         TIMESTAMPTZ DEFAULT NOW(),
+            transport           TEXT NOT NULL,
+            remote_address      TEXT,
+            sending_application TEXT,
+            sending_facility    TEXT,
+            message_type        TEXT,
+            control_id          TEXT,
+            status              TEXT NOT NULL DEFAULT 'received',
+            ack_code            TEXT,
+            error               TEXT,
+            raw                 TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hl7_messages_control
+            ON hl7_messages(sending_facility, control_id) WHERE status IN ('processed', 'ignored');
+        CREATE INDEX IF NOT EXISTS idx_hl7_messages_received ON hl7_messages(received_at DESC);
+
+        CREATE TABLE IF NOT EXISTS orders (
+            id                    SERIAL PRIMARY KEY,
+            order_key             TEXT NOT NULL UNIQUE,
+            sending_facility      TEXT,
+            accession             TEXT,
+            placer_number         TEXT,
+            filler_number         TEXT,
+            patient_mrn           TEXT NOT NULL,
+            patient_issuer        TEXT NOT NULL DEFAULT '',
+            patient_name          TEXT,
+            birth_date            DATE,
+            sex                   TEXT,
+            patient_id            INTEGER REFERENCES patients(id) ON DELETE SET NULL,
+            procedure_code        TEXT,
+            procedure_description TEXT,
+            modality              TEXT,
+            ordering_provider     TEXT,
+            scheduled_at          TIMESTAMPTZ,
+            study_uid             TEXT,
+            status                TEXT NOT NULL DEFAULT 'scheduled',
+            order_control         TEXT,
+            detail                TEXT,
+            last_message_id       BIGINT,
+            created_at            TIMESTAMPTZ DEFAULT NOW(),
+            updated_at            TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_orders_accession ON orders(accession) WHERE accession IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_orders_patient ON orders(patient_id);
+        CREATE INDEX IF NOT EXISTS idx_exams_accession ON exams(accession) WHERE accession IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS procedure_modality_map (
+            id                  SERIAL PRIMARY KEY,
+            procedure_code      TEXT,
+            description_pattern TEXT,
+            modality            TEXT NOT NULL,
+            created_at          TIMESTAMPTZ DEFAULT NOW(),
+            CHECK (procedure_code IS NOT NULL OR description_pattern IS NOT NULL)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_procedure_map_code
+            ON procedure_modality_map(upper(procedure_code)) WHERE procedure_code IS NOT NULL;
+
         -- Trigram extension + indexes for fast ILIKE searches
         CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
@@ -213,10 +424,23 @@ public static class SchemaInitializer
         CREATE INDEX IF NOT EXISTS idx_exams_description_trgm
             ON exams USING gin (description gin_trgm_ops);
 
-        -- Partial index for routing queue processor queries
-        CREATE INDEX IF NOT EXISTS idx_routing_log_queue
-            ON routing_log(status, attempts, queued_at)
-            WHERE status IN ('queued', 'failed') AND attempts < 3;
+        -- Routing queue: retry scheduling + send leases (replaces the fixed 3-attempt limit)
+        ALTER TABLE routing_log ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;
+        ALTER TABLE routing_log ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+        DROP INDEX IF EXISTS idx_routing_log_queue;
+        -- Legacy failures (old 3-attempt rule, no retry schedule) stay terminal after upgrade
+        -- rather than being re-sent automatically; they can still be resent from the UI.
+        UPDATE routing_log SET status = 'dead'
+        WHERE status = 'failed' AND attempts >= 3 AND next_attempt_at IS NULL;
+        -- Send order: current exams (priority 100) ahead of priors (200)
+        ALTER TABLE routing_log ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 100;
+        DROP INDEX IF EXISTS idx_routing_log_ready;
+        CREATE INDEX IF NOT EXISTS idx_routing_log_ready_prio
+            ON routing_log(priority, queued_at)
+            WHERE status IN ('queued', 'failed');
+        CREATE INDEX IF NOT EXISTS idx_routing_log_sending
+            ON routing_log(claimed_at)
+            WHERE status = 'sending';
 
         -- Foreign key indexes (critical for JOIN and CASCADE performance at scale)
         CREATE INDEX IF NOT EXISTS idx_exams_patient_id ON exams(patient_id);
@@ -246,6 +470,30 @@ public static class SchemaInitializer
             ALTER TABLE remote_routing_log ADD COLUMN claimed_at TIMESTAMPTZ;
           END IF;
         END $$;
+
+        -- Non-destructive migration: agent staging backlog (reported via heartbeat)
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS staging_backlog INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS staging_oldest_seconds INTEGER NOT NULL DEFAULT 0;
+
+        -- Remote routing: study stability window + late-instance tracking
+        ALTER TABLE remote_routing_log ADD COLUMN IF NOT EXISTS last_instance_at TIMESTAMPTZ;
+        ALTER TABLE remote_routing_log ADD COLUMN IF NOT EXISTS resend_after_ack BOOLEAN NOT NULL DEFAULT FALSE;
+
+        -- One active remote route per study × destination. Older duplicates (created by
+        -- the previous racy check-then-insert) are retired before the index is built.
+        UPDATE remote_routing_log r SET status = 'superseded'
+        WHERE r.status IN ('waiting', 'published', 'claimed')
+          AND EXISTS (SELECT 1 FROM remote_routing_log r2
+                      WHERE r2.study_uid = r.study_uid
+                        AND r2.destination_id IS NOT DISTINCT FROM r.destination_id
+                        AND r2.status IN ('waiting', 'published', 'claimed')
+                        AND r2.id < r.id);
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_remote_routing_active
+            ON remote_routing_log(study_uid, destination_id)
+            WHERE status IN ('waiting', 'published', 'claimed');
+        CREATE INDEX IF NOT EXISTS idx_remote_routing_waiting
+            ON remote_routing_log(last_instance_at)
+            WHERE status = 'waiting';
 
         -- Partial index for pending remote routes (used by polling endpoint)
         CREATE INDEX IF NOT EXISTS idx_remote_routing_log_pending

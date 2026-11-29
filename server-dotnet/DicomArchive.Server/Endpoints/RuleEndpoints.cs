@@ -32,6 +32,7 @@ public static class RuleEndpoints
             r.MatchModality, r.MatchAeTitle, r.MatchReceivingAe, r.MatchBodyPart,
             r.MatchDescriptionPattern, r.MatchReferringPattern,
             r.OnReceive, r.Description, r.CreatedAt, r.UpdatedAt,
+            r.PriorCount, r.PriorModalities, r.PriorMaxAgeYears, r.PriorDescriptionPattern, r.OnOrder,
             Destinations = r.RuleDestinations.Select(rd => new {
                 rd.Destination.Id, rd.Destination.Name, rd.Destination.AeTitle,
                 rd.Destination.Host, rd.Destination.Port, rd.Destination.Enabled
@@ -52,6 +53,7 @@ public static class RuleEndpoints
             rule.MatchModality, rule.MatchAeTitle, rule.MatchReceivingAe, rule.MatchBodyPart,
             rule.MatchDescriptionPattern, rule.MatchReferringPattern,
             rule.OnReceive, rule.Description,
+            rule.PriorCount, rule.PriorModalities, rule.PriorMaxAgeYears, rule.PriorDescriptionPattern, rule.OnOrder,
             DestinationIds = rule.RuleDestinations.Select(rd => rd.DestinationId).ToList()
         });
     }
@@ -60,6 +62,7 @@ public static class RuleEndpoints
     {
         if (body.DestinationIds.Count == 0)
             return Results.BadRequest("At least one destination is required");
+        if (Validate(body) is { } invalid) return invalid;
 
         var rule = new RoutingRule
         {
@@ -74,6 +77,11 @@ public static class RuleEndpoints
             MatchReferringPattern   = string.IsNullOrWhiteSpace(body.MatchReferringPattern) ? null : body.MatchReferringPattern.Trim(),
             OnReceive               = body.OnReceive,
             Description             = body.Description,
+            PriorCount              = body.PriorCount is > 0 ? body.PriorCount : null,
+            PriorModalities         = NormaliseList(body.PriorModalities),
+            PriorMaxAgeYears        = body.PriorMaxAgeYears is > 0 ? body.PriorMaxAgeYears : null,
+            PriorDescriptionPattern = string.IsNullOrWhiteSpace(body.PriorDescriptionPattern) ? null : body.PriorDescriptionPattern.Trim(),
+            OnOrder                 = body.OnOrder,
             CreatedAt               = DateTime.UtcNow,
             UpdatedAt               = DateTime.UtcNow,
         };
@@ -89,6 +97,7 @@ public static class RuleEndpoints
             rule.MatchModality, rule.MatchAeTitle, rule.MatchReceivingAe, rule.MatchBodyPart,
             rule.MatchDescriptionPattern, rule.MatchReferringPattern,
             rule.OnReceive, rule.Description,
+            rule.PriorCount, rule.PriorModalities, rule.PriorMaxAgeYears, rule.PriorDescriptionPattern, rule.OnOrder,
             DestinationIds = body.DestinationIds
         });
     }
@@ -101,6 +110,7 @@ public static class RuleEndpoints
         if (rule is null) return Results.NotFound();
         if (body.DestinationIds.Count == 0)
             return Results.BadRequest("At least one destination is required");
+        if (Validate(body) is { } invalid) return invalid;
 
         rule.Name                    = body.Name;
         rule.Priority                = body.Priority;
@@ -113,6 +123,11 @@ public static class RuleEndpoints
         rule.MatchReferringPattern   = string.IsNullOrWhiteSpace(body.MatchReferringPattern) ? null : body.MatchReferringPattern.Trim();
         rule.OnReceive               = body.OnReceive;
         rule.Description             = body.Description;
+        rule.PriorCount              = body.PriorCount is > 0 ? body.PriorCount : null;
+        rule.PriorModalities         = NormaliseList(body.PriorModalities);
+        rule.PriorMaxAgeYears        = body.PriorMaxAgeYears is > 0 ? body.PriorMaxAgeYears : null;
+        rule.PriorDescriptionPattern = string.IsNullOrWhiteSpace(body.PriorDescriptionPattern) ? null : body.PriorDescriptionPattern.Trim();
+        rule.OnOrder                 = body.OnOrder;
         rule.UpdatedAt               = DateTime.UtcNow;
 
         // Replace destinations
@@ -126,6 +141,7 @@ public static class RuleEndpoints
             rule.MatchModality, rule.MatchAeTitle, rule.MatchReceivingAe, rule.MatchBodyPart,
             rule.MatchDescriptionPattern, rule.MatchReferringPattern,
             rule.OnReceive, rule.Description,
+            rule.PriorCount, rule.PriorModalities, rule.PriorMaxAgeYears, rule.PriorDescriptionPattern, rule.OnOrder,
             DestinationIds = body.DestinationIds
         });
     }
@@ -242,29 +258,58 @@ public static class RuleEndpoints
         return Results.Ok(merged);
     }
 
-    static async Task<IResult> ResendRoute(ArchiveDbContext db, RouterService router, int id)
+    static async Task<IResult> ResendRoute(ArchiveDbContext db, RoutingQueueSignal queueSignal, int id)
     {
         var entry = await db.RoutingLog.FindAsync(id);
         if (entry is null) return Results.NotFound();
-        entry.Status = "queued";
-        entry.Attempts = 0;
-        entry.LastError = null;
+        if (entry.Status == "sending")
+            return Results.Conflict(new { ok = false, error = "Route is currently being sent" });
+        entry.Status        = "queued";
+        entry.Attempts      = 0;
+        entry.LastError     = null;
+        entry.NextAttemptAt = null;
         await db.SaveChangesAsync();
-        _ = Task.Run(() => router.ProcessQueueAsync());
+        queueSignal.Notify();
         return Results.Ok(new { ok = true });
     }
 
-    static async Task<IResult> ResendAllFailed(ArchiveDbContext db, RouterService router)
+    static async Task<IResult> ResendAllFailed(ArchiveDbContext db, RoutingQueueSignal queueSignal)
     {
         var count = await db.RoutingLog
-            .Where(rl => rl.Status == "failed")
+            .Where(rl => rl.Status == "failed" || rl.Status == "dead")
             .ExecuteUpdateAsync(s => s
                 .SetProperty(rl => rl.Status, "queued")
                 .SetProperty(rl => rl.Attempts, 0)
+                .SetProperty(rl => rl.NextAttemptAt, (DateTime?)null)
                 .SetProperty(rl => rl.LastError, (string?)null));
         if (count > 0)
-            _ = Task.Run(() => router.ProcessQueueAsync());
+            queueSignal.Notify();
         return Results.Ok(new { ok = true, count });
+    }
+
+    private static List<string>? NormaliseList(List<string>? values)
+    {
+        var list = values?.Select(v => v.Trim().ToUpperInvariant()).Where(v => v != "").Distinct().ToList();
+        return list is { Count: > 0 } ? list : null;
+    }
+
+    /// <summary>Rejects settings that would otherwise fail silently at routing time.</summary>
+    private static IResult? Validate(RuleIn body)
+    {
+        if (body.PriorCount is < 0 or > 20)
+            return Results.BadRequest("prior_count must be between 0 and 20");
+        if (body.PriorMaxAgeYears is < 0 or > 100)
+            return Results.BadRequest("prior_max_age_years must be between 0 and 100");
+        foreach (var (name, pattern) in new[] {
+                     ("match_description_pattern", body.MatchDescriptionPattern),
+                     ("match_referring_pattern", body.MatchReferringPattern),
+                     ("prior_description_pattern", body.PriorDescriptionPattern) })
+        {
+            if (string.IsNullOrWhiteSpace(pattern)) continue;
+            try { _ = new System.Text.RegularExpressions.Regex(pattern); }
+            catch (ArgumentException ex) { return Results.BadRequest($"{name} is not a valid regular expression: {ex.Message}"); }
+        }
+        return null;
     }
 
     private static string? Normalise(string? s) =>

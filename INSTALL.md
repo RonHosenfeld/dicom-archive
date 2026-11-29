@@ -149,7 +149,9 @@ See [Section 5](#5-configuration).
 ### Step 3 — Create the data directories
 
 ```bash
-mkdir -p data/received data/quarantine
+mkdir -p data/received data/staging data/quarantine
+# The .NET server runs as a non-root user (uid/gid 1654) and must be able to write the archive
+sudo chown 1654:1654 data/received
 ```
 
 These are mounted into the containers as volumes:
@@ -157,24 +159,35 @@ These are mounted into the containers as volumes:
 | Directory | Purpose |
 |-----------|---------|
 | `data/received/` | Stored DICOM files (the archive itself) |
+| `data/staging/` | Agent's durable queue: images received but not yet confirmed stored. Must be persistent. |
 | `data/quarantine/` | Files that failed validation (for manual review) |
+
+**Using a NAS for the archive:** mount the share on the host (NFS or SMB) and set
+`ARCHIVE_STORAGE_PATH` to the mount point, e.g. in a `.env` file next to
+`docker-compose.yml`:
+
+```env
+ARCHIVE_STORAGE_PATH=/mnt/nas/dicom-archive
+```
+
+The share must be writable by uid/gid 1654 (or set `ARCHIVE_UID` / `ARCHIVE_GID` to an
+account that can write it — for NFS with `root_squash`, use the share owner's ids).
+The server's health check (`/healthz`) writes a probe file to the archive; until it
+succeeds the server reports *unhealthy*, the agent is not started, and the server log
+says `Archive storage is NOT writable`.
 
 ### Step 4 — (Optional) Change the database password
 
-The default password in `docker-compose.yml` is `changeme`. For a lab or production
-environment, replace it in two places:
+The default database password is `changeme`. For a lab or production environment set
+`POSTGRES_PASSWORD` in a `.env` file next to `docker-compose.yml` (it is used by both the
+`postgres` and `server` services, so there is only one place to change it):
 
-In `docker-compose.yml`, find the `postgres` service:
-```yaml
-environment:
-  POSTGRES_PASSWORD: changeme        # ← change this
+```env
+POSTGRES_PASSWORD=a-long-random-password
+AGENT_API_KEY=another-long-random-secret
 ```
 
-And in both `agent` and `server` environment sections:
-```yaml
-DATABASE_URL: postgresql://dicom:changeme@postgres:5432/dicom_archive
-                                   # ↑ match the password above
-```
+Only the server talks to Postgres; agents have no database access.
 
 ---
 
@@ -252,6 +265,129 @@ QUARANTINE_PATH=./quarantine
 # Max file size accepted (bytes) — 0 = unlimited
 MAX_FILE_BYTES=0
 ```
+
+---
+
+### Ingest & routing reliability settings (.NET server)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MAX_UPLOAD_BYTES` | `10737418240` (10 GiB) | Largest single instance accepted by `/ingest/upload`. Must exceed your largest DBT / multi-frame object. |
+| `ROUTING_MAX_ATTEMPTS` | `30` | Attempts before a direct route is marked `dead`. Retries back off 30 s → 1 h, so 30 attempts ≈ 24 h. |
+| `ROUTING_SEND_LEASE_MINUTES` | `15` | A route stuck in `sending` longer than this (e.g. after a crash) is re-queued. |
+| `REMOTE_STABILITY_SECONDS` | `120` | A study must receive no new instances for this long before it is published to a remote agent. |
+
+**Instance lifecycle:** `pending` (metadata registered) → `uploaded` (bytes stored and
+SHA-256 verified by the server) → `stored` (confirmed; routing evaluated).
+
+**Agent staging is the durability boundary.** The agent fsyncs each received object
+(`<uid>.dcm` + `<uid>.json`) to `STAGING_PATH` before answering the modality, and only
+deletes it once the server confirms it stored. Staging survives agent and server restarts;
+the agent re-scans it on startup and every 30 s. Put `STAGING_PATH` on a persistent
+volume, and alert on the `staging_backlog` / `staging_oldest_seconds` values reported in
+`GET /api/agents`.
+
+**Routing statuses:** `queued` → `sending` → `success`; failures become `failed` (retry
+scheduled) and finally `dead`. Use **Resend All Failed** in the UI to retry `failed`
+and `dead` routes. Remote routes: `waiting` (study still arriving) → `published` →
+`claimed` → `delivered`.
+
+---
+
+### Patient identity (multi-site)
+
+Patients are identified by **PatientID + issuer** (assigning authority), never by
+PatientID alone. The issuer comes from the image's `(0010,0021) Issuer of Patient ID`,
+or from the agent's `DEFAULT_PATIENT_ID_ISSUER` when the modality does not send one.
+Give each site / MRN domain its own issuer so identical MRNs from different hospitals
+stay separate.
+
+- Instances with no PatientID are **not** merged: each such study gets its own
+  placeholder patient (`patient_id = UNKNOWN`, `id_missing = true`). On upgrade, the old
+  shared `UNKNOWN` patient is split automatically, one placeholder per study.
+- Birth date and sex are captured. A mismatch for an existing patient, or a study that
+  arrives under a different patient than it was first filed under, is recorded in
+  `patient_identity_conflicts` and listed at `GET /api/identity-conflicts`
+  (resolve with `POST /api/identity-conflicts/{id}/resolve`). The study is never
+  silently moved. Prior routing will skip patients with unresolved conflicts.
+
+**Adding an issuer to an existing install:** patients ingested before you set
+`DEFAULT_PATIENT_ID_ISSUER` have an empty issuer, so new studies would be filed under a
+separate patient. Assign the issuer to the legacy records once, per site, before
+restarting the agent with the new setting, for example:
+
+```sql
+UPDATE patients p SET issuer = 'SITE_A'
+WHERE p.issuer = '' AND NOT p.id_missing
+  AND EXISTS (SELECT 1 FROM exams e JOIN series s ON s.exam_id = e.id
+              JOIN instances i ON i.series_id = s.id
+              WHERE e.patient_id = p.id AND i.receiving_ae = 'SITE_A_AGENT_AE');
+```
+
+### Modalities
+
+Each series stores its own modality, and each exam stores `modalities` (every modality
+in the study) as well as a primary `modality`. Non-image objects (SR, KO, PR, DOC, OT)
+never set the primary modality, so a CAD report that arrives first no longer labels a
+mammogram as `SR`. A rule's **Modality** matches the instance's own modality *or* any
+modality already in its study, so CAD SRs, key objects and presentation states travel
+with an `MG` rule. (An object that arrives before any image of the study is evaluated
+against what the study contains at that moment; study-level routing in the prior-routing
+phase removes this edge case.)
+
+The agent accepts non-image storage objects (SR, KO, PR, encapsulated PDF/CDA, raw
+data, waveforms); only image objects are required to carry pixel data.
+
+---
+
+### Cataloging an existing archive in place (bulk import)
+
+Pre-existing `.dcm` trees — an old PACS export, a NAS full of files that never went
+through an agent — can be indexed **without copying them**. The server reads only each
+file's DICOM header; the files stay where they are and are served, viewed and routed
+from that location. Imports never trigger routing rules.
+
+1. Make the tree visible to the server read-only, under a directory listed in
+   `IMPORT_ALLOWED_ROOTS` (Compose default: `/import`). In `docker-compose.yml`:
+   ```yaml
+   volumes:
+     - /mnt/nas/old-pacs:/import/old-pacs:ro
+   ```
+   The server user (uid 1654) needs read access to the files.
+2. Register it as a storage volume:
+   ```bash
+   curl -X POST http://localhost:8080/api/storage-volumes -H 'Content-Type: application/json' \
+        -d '{"name":"OLD_PACS","root_path":"/import/old-pacs","description":"2012-2023 PACS export"}'
+   ```
+3. Start an import job. `default_issuer` is the patient-ID issuer for files that do not
+   carry `(0010,0021)` — use the same value the live agent for that site uses
+   (`DEFAULT_PATIENT_ID_ISSUER`) so priors and new exams land on the same patient.
+   ```bash
+   curl -X POST http://localhost:8080/api/import-jobs -H 'Content-Type: application/json' \
+        -d '{"volume":"OLD_PACS","default_issuer":"SITE_A","workers":16}'
+   ```
+   Optional: `"sub_path":"2019"` to crawl part of the volume, `"compute_sha256":true` to
+   hash every file while indexing (reads every byte — much slower on a large archive).
+4. Watch progress: `GET /api/import-jobs/{id}` (counts, files/second, current directory).
+   `POST /api/import-jobs/{id}/pause`, `/resume`, `/cancel`. A job interrupted by a restart
+   resumes automatically about two minutes later.
+5. Review what was not indexed: `GET /api/import-jobs/{id}/files?status=failed`
+   (`duplicate`, `not_dicom` likewise), and identity conflicts at
+   `GET /api/identity-conflicts`.
+
+**Outcomes per file:** `indexed`; `duplicate` (its SOP Instance UID is already archived —
+the existing copy is kept and the location is reported); `not_dicom` (no DICOM signature,
+or a DICOMDIR); `failed` (unreadable or missing UIDs). Hidden files and symbolic links
+are not followed.
+
+**Re-running** a job on the same volume only examines new or changed files (size and
+modification time are compared with the previous scan) and retries earlier failures, so
+it can be scheduled to pick up files added to the tree later.
+
+**Throughput** is dominated by file-open latency, not file size, because pixel data is
+skipped. On local disk the importer measured roughly 2,000–4,600 files/s; on a NAS expect
+hundreds to a few thousand files/s depending on latency and `workers` — on the order of
+1–10 hours per million files, and the job can be paused during clinical hours.
 
 ---
 
@@ -510,6 +646,106 @@ Click **Route Log** in the sidebar to see:
 - Number of attempts
 - Error message on failure
 
+### Routing prior studies with the current exam
+
+A rule can also send each patient's **prior studies** when a new study arrives — for
+example "a new MG exam goes to the reading site together with the 5 most recent prior MG
+or breast US exams from the last 10 years". In the rule editor, fill in **Prior studies**:
+
+| Field | Example | Meaning |
+|---|---|---|
+| Number of priors | `5` | How many of the most recent qualifying studies to send (empty = none) |
+| Prior modalities | `MG,US` | A prior must contain one of these (empty = the rule's modality) |
+| Look back (years) | `10` | Ignore priors older than this, relative to the new study's date |
+| Prior description pattern | `MAMMO\|BREAST` | Regex on the prior's study description — keeps e.g. abdominal ultrasound out |
+
+How it behaves:
+- Priors are chosen **once per new study and destination**, the first time the rule
+  matches the study. They go to the same destinations as the current exam; direct
+  destinations receive them **after** current exams (lower queue priority), remote
+  agents receive each prior as a complete study.
+- A prior already delivered to that destination within `PRIOR_RESEND_AFTER_DAYS`
+  (default 30) is not sent again, so a patient's second exam a week later does not
+  resend the same history.
+- **Safety:** priors are *not* sent for a patient with no Patient ID, or with unresolved
+  identity conflicts (`GET /api/identity-conflicts`). Resolve the conflict, then retry
+  the request.
+- Priors include studies cataloged by bulk import, so historical archives become
+  available as priors once indexed.
+- CAD reports, key objects and presentation states that arrive *before* the first
+  image of a study are sent along when the rule first matches (catch-up).
+
+See what was sent for each exam, and why anything was not:
+`GET /api/prior-requests?study_uid=<uid>` (statuses: `queued`, `satisfied` — everything
+was already at the destination, `skipped` — with the reason, `failed`).
+`POST /api/prior-requests/{id}/retry` re-runs selection;
+`POST /api/studies/{studyUid}/route-priors` with `{"rule_id": n}` sends priors for any
+study on demand.
+
+### Sending priors when an HL7 order arrives (before the exam)
+
+The server can receive imaging orders from the RIS or an interface engine and send the
+patient's priors **before the exam is acquired**, so they are already at the reading site
+when the new images arrive.
+
+**Supported messages:** `ORM^O01`, `OMG^O19`, `OMI^O23` over **MLLP** (TCP, default port
+2575) or `POST /api/hl7/messages` (raw message body). Every message is stored before it
+is acknowledged. ACK codes: `AA` processed (also for duplicates and message types that
+are not handled, e.g. ADT — so an interface engine never stalls), `AE` the message cannot
+be used (reason in MSA-3 / ERR), `AR` the archive could not process it — resend.
+
+**Setup**
+
+1. Enable the interface and restrict who may send:
+   ```env
+   HL7_ENABLED=true
+   HL7_ALLOWED_IPS=10.1.2.3            # interface engine / RIS address(es); empty = any
+   ```
+2. Map the RIS assigning authority (PID-3.4) to the **issuer the archive uses for that
+   site** (the agent's `DEFAULT_PATIENT_ID_ISSUER`). Without a match the order is stored
+   but no priors are sent — the RIS and the archive must agree on who the patient is.
+   ```env
+   HL7_ISSUER_MAP=HOSPA=SITE_A,HOSPB=SITE_B
+   HL7_DEFAULT_ISSUER=SITE_A           # when PID-3 carries no assigning authority
+   ```
+3. Tell the server where your RIS puts the accession number (first non-empty wins):
+   ```env
+   HL7_ACCESSION_FIELDS=IPC-1,OBR-18,ORC-3,OBR-3
+   ```
+4. Make sure orders resolve to a modality. In order of precedence: `IPC-5` (OMI),
+   a procedure-code mapping, `OBR-24` when it holds a DICOM modality, a description
+   mapping. Add mappings for your procedure codes:
+   ```bash
+   curl -X POST http://localhost:8080/api/procedure-map -H 'Content-Type: application/json' \
+        -d '{"procedure_code":"MAMSCR","modality":"MG"}'
+   curl -X POST http://localhost:8080/api/procedure-map -H 'Content-Type: application/json' \
+        -d '{"description_pattern":"ULTRASOUND|\\bUS\\b","modality":"US"}'
+   ```
+5. In the routing rule, set **Prior studies** and switch on **Also send priors when an
+   HL7 order arrives**. For orders, the rule's Modality, Study Description pattern
+   (matched against the procedure description) and Referring pattern (ordering provider)
+   are evaluated; rules that depend on a sending/receiving AE or body part are not
+   applied to orders, because an order has none.
+
+**Timing:** priors are sent at the scheduled time (TQ1-7, OBR-27, ORC-7, OBR-36 or OBR-7)
+minus `HL7_PRIOR_LEAD_HOURS` (default 12) — immediately if that time has passed — so an
+order booked weeks ahead does not fill a reading site's cache early. Times without a UTC
+offset are read in `HL7_TIMEZONE` (IANA name; default: server time zone).
+
+**Order lifecycle:** `NW`/`XO` schedule or reschedule (pending priors move with the new
+time); `CA`/`OC`/`DC` cancel and `HD` holds — pending prior requests are cancelled
+(priors already sent are not recalled). When the exam arrives with the order's accession
+number, the order becomes `completed`, any prior request still waiting is released at
+once, and the exam itself is never selected as one of its own priors. Priors already
+delivered for the order are not resent for the exam (`PRIOR_RESEND_AFTER_DAYS`).
+
+**Safety:** a birth-date or sex mismatch between the order and the archive's patient is
+recorded as an identity conflict and blocks priors until reviewed.
+
+**Monitoring:** `GET /api/orders` (each order with its prior requests and their status),
+`GET /api/hl7/messages?status=error` (rejected messages, with reason),
+`GET /api/hl7/messages/{id}` (raw message).
+
 ---
 
 ## 10. Multi-Site Deployments
@@ -524,10 +760,12 @@ has its own AE title, which becomes its unique identity in the system.
    ```env
    AE_TITLE=ARCHIVE_SITE_B
    ```
-3. Point `DATABASE_URL` and `ROUTER_URL` at the shared Postgres and server:
+3. Point the agent at the shared server and give it the shared API key and this
+   site's patient-ID issuer (agents never connect to Postgres directly):
    ```env
-   DATABASE_URL=postgresql://dicom:changeme@<shared-server-ip>:5432/dicom_archive
-   ROUTER_URL=http://<shared-server-ip>:8080
+   SERVER_URL=http://<shared-server-ip>:8080
+   AGENT_API_KEY=<same value as on the server>
+   DEFAULT_PATIENT_ID_ISSUER=SITE_B
    ```
 4. Start only the agent container (not its own Postgres or server):
    ```bash
@@ -590,7 +828,7 @@ Expected:
 ### Check the agent received an image
 
 ```bash
-docker compose logs agent | grep "✓ Stored"
+docker compose logs agent | grep "✓ Uploaded and confirmed"
 ```
 
 Expected:
@@ -719,7 +957,10 @@ docker compose logs server
 
 - If server shows a DB connection error, Postgres may have restarted →
   `docker compose restart server`
-- Check `DATABASE_URL` is set correctly in `docker-compose.yml`
+- Check the `ConnectionStrings__dicom-archive` value / `POSTGRES_PASSWORD` in `docker-compose.yml`
+- `docker compose ps` shows the server *unhealthy* → `docker compose logs server | grep -i writable`
+  (archive storage permissions; see Step 3)
+- Images waiting on the agent: `ls data/staging | wc -l` — they are retried automatically
 
 ---
 
@@ -807,7 +1048,12 @@ dicom-archive/
 │   ├── Dockerfile
 │   └── requirements.txt
 │
-├── server/                     API server + web UI source
+├── server-dotnet/              .NET API server, web UI, routing engine (deployed by Compose)
+│   └── DicomArchive.Server/
+│       ├── Dockerfile          Built from the repo root (needs aspire/ServiceDefaults)
+│       └── wwwroot/index.html  Web management UI
+│
+├── server/                     Legacy Python server (reference only, not deployed)
 │   ├── server.py               FastAPI application
 │   ├── db.py                   Postgres read/write queries
 │   ├── router.py               Routing engine (C-STORE SCU)
@@ -818,6 +1064,7 @@ dicom-archive/
 │
 ├── data/                       Runtime data (created by you, not in git)
 │   ├── received/               Stored DICOM files
+│   ├── staging/                Agent queue (received, not yet confirmed stored)
 │   └── quarantine/             Failed/rejected files for review
 │
 ├── docker-compose.yml          Orchestration

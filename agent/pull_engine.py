@@ -8,6 +8,7 @@ Follows the same start/stop/worker pattern as uploader.py.
 """
 
 import os
+import shutil
 import asyncio
 import logging
 import tempfile
@@ -132,11 +133,8 @@ class PullEngine:
                         None, self._cstore, tmp_path, dest_ae, dest_host, dest_port
                     )
 
-                    # Clean up temp file
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
+                    # Clean up temp file and its private directory
+                    shutil.rmtree(os.path.dirname(tmp_path), ignore_errors=True)
 
                     if ok:
                         success_count += 1
@@ -195,22 +193,28 @@ class PullEngine:
             return None
 
     def _cstore(self, dcm_path: str, ae_title: str, host: str, port: int) -> bool:
-        """Synchronous C-STORE SCU — called via run_in_executor."""
+        """
+        Synchronous C-STORE SCU — called via run_in_executor.
+
+        Only the header is parsed (to negotiate the presentation context); the
+        dataset itself is sent straight from the file by pynetdicom, so a
+        multi-gigabyte DBT object is never decoded or held in memory. The server
+        always serves Part 10 files (it adds the preamble to legacy blobs).
+        """
         try:
-            # force=True: blobs are stored without the 128-byte Part 10 preamble
-            # since pynetdicom's C-STORE doesn't transmit it and the agent saves
-            # with write_like_original=True
-            ds = dcmread(dcm_path, force=True)
+            hdr = dcmread(dcm_path, stop_before_pixels=True)
             ae = AE(ae_title=self.ae_title)
-            ae.add_requested_context(ds.SOPClassUID, ds.file_meta.TransferSyntaxUID)
+            ae.add_requested_context(hdr.SOPClassUID, hdr.file_meta.TransferSyntaxUID)
 
             assoc = ae.associate(host, port, ae_title=ae_title)
             if not assoc.is_established:
                 logger.error("Could not associate with %s@%s:%d", ae_title, host, port)
                 return False
 
-            status = assoc.send_c_store(ds)
-            assoc.release()
+            try:
+                status = assoc.send_c_store(dcm_path)
+            finally:
+                assoc.release()
 
             if status and status.Status == 0x0000:
                 return True

@@ -14,6 +14,8 @@ public static class StudyEndpoints
         app.MapGet("/api/instances/{instanceUid}", GetInstance);
         app.MapGet("/api/instances/{instanceUid}/file", DownloadInstance);
         app.MapGet("/api/stats", GetStats);
+        app.MapGet("/api/identity-conflicts", ListIdentityConflicts);
+        app.MapPost("/api/identity-conflicts/{id:int}/resolve", ResolveIdentityConflict);
     }
 
     static async Task<IResult> ListStudies(
@@ -38,7 +40,10 @@ public static class StudyEndpoints
             );
         }
         if (!string.IsNullOrEmpty(modality))
-            q = q.Where(e => e.Modality == modality.ToUpper());
+        {
+            var m = modality.ToUpper();
+            q = q.Where(e => e.Modalities.Contains(m) || e.Modality == m);
+        }
         if (DateOnly.TryParse(date_from, out var df))
             q = q.Where(e => e.StudyDate >= df);
         if (DateOnly.TryParse(date_to, out var dt))
@@ -53,7 +58,8 @@ public static class StudyEndpoints
                 e.Description, e.Modality,
                 e.Patient.PatientId, e.Patient.Name, e.Patient.BirthDate,
                 e.SeriesList.Count,
-                e.SeriesList.Sum(s => s.Instances.Count)
+                e.SeriesList.Sum(s => s.Instances.Count),
+                e.Modalities, e.Patient.Issuer, e.Patient.IdMissing
             ))
             .ToListAsync();
 
@@ -104,16 +110,42 @@ public static class StudyEndpoints
     static async Task<IResult> DownloadInstance(
         ArchiveDbContext db,
         DicomArchive.Server.Services.StorageService storage,
-        string instanceUid)
+        ILogger<Program> logger,
+        string instanceUid,
+        CancellationToken ct)
     {
-        var inst = await db.Instances.FirstOrDefaultAsync(i => i.InstanceUid == instanceUid);
+        var inst = await db.Instances.AsNoTracking().FirstOrDefaultAsync(i => i.InstanceUid == instanceUid, ct);
         if (inst is null) return Results.NotFound();
+        return await DicomBlobResults.FileAsync(storage, logger, inst.BlobKey, $"{instanceUid}.dcm", ct);
+    }
 
-        var path = await storage.FetchToTempAsync(inst.BlobKey);
-        var bytes = await File.ReadAllBytesAsync(path);
-        File.Delete(path);
+    /// <summary>
+    /// Unresolved patient-identity inconsistencies (DOB/sex mismatch, a study claimed by
+    /// two patients). Patients listed here must not be used for automatic prior routing
+    /// until a person has reviewed and resolved the conflict.
+    /// </summary>
+    static async Task<IResult> ListIdentityConflicts(ArchiveDbContext db, bool include_resolved = false, int limit = 200)
+    {
+        var rows = await db.IdentityConflicts
+            .Where(c => include_resolved || !c.Resolved)
+            .OrderByDescending(c => c.DetectedAt)
+            .Take(Math.Min(limit, 1000))
+            .Select(c => new {
+                c.Id, c.Field, c.ExistingValue, c.IncomingValue, c.StudyUid, c.InstanceUid,
+                c.SendingAe, c.DetectedAt, c.Resolved,
+                PatientId     = c.Patient != null ? c.Patient.PatientId : null,
+                PatientIssuer = c.Patient != null ? c.Patient.Issuer : null,
+                PatientName   = c.Patient != null ? c.Patient.Name : null,
+            })
+            .ToListAsync();
+        return Results.Ok(rows);
+    }
 
-        return Results.File(bytes, "application/dicom", $"{instanceUid}.dcm");
+    static async Task<IResult> ResolveIdentityConflict(ArchiveDbContext db, int id)
+    {
+        var n = await db.IdentityConflicts.Where(c => c.Id == id)
+            .ExecuteUpdateAsync(s => s.SetProperty(c => c.Resolved, true));
+        return n == 0 ? Results.NotFound() : Results.Ok(new { ok = true });
     }
 
     static async Task<IResult> GetStats(ArchiveDbContext db)
@@ -125,7 +157,7 @@ public static class StudyEndpoints
             TotalInstances   : await db.Instances.LongCountAsync(),
             TotalBytes       : await db.Instances.SumAsync(i => i.SizeBytes ?? 0),
             RoutesOk         : await db.RoutingLog.LongCountAsync(r => r.Status == "success"),
-            RoutesFailed     : await db.RoutingLog.LongCountAsync(r => r.Status == "failed"),
+            RoutesFailed     : await db.RoutingLog.LongCountAsync(r => r.Status == "failed" || r.Status == "dead"),
             RoutesQueued     : await db.RoutingLog.LongCountAsync(r => r.Status == "queued"),
             RemotePublished  : await db.RemoteRoutingLog.LongCountAsync(r => r.Status == "published"),
             RemoteClaimed    : await db.RemoteRoutingLog.LongCountAsync(r => r.Status == "claimed"),

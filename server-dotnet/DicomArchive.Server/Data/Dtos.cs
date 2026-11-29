@@ -2,7 +2,7 @@ namespace DicomArchive.Server.Data;
 
 // IngestEndpoints
 record AgentRegistration(string AeTitle, string Host, int? ListenPort, string? StorageBackend, string? Version, bool? RemoteRoutingEnabled = false);
-record AgentHeartbeat(string AeTitle, long InstancesDelta);
+record AgentHeartbeat(string AeTitle, long InstancesDelta, int? StagingBacklog = null, int? StagingOldestSeconds = null);
 
 // AgentEndpoints
 record AgentUpdate(string? Description, bool? Enabled);
@@ -11,10 +11,13 @@ record AgentUpdate(string? Description, bool? Enabled);
 record DestinationIn(string Name, string AeTitle, string Host, int Port, string? Description, bool Enabled, string RoutingMode = "direct", string? RemoteAgentAe = null);
 
 // RuleEndpoints
-record RuleIn(string Name, int Priority, bool Enabled, string? MatchModality, string? MatchAeTitle, string? MatchReceivingAe, string? MatchBodyPart, string? MatchDescriptionPattern, string? MatchReferringPattern, bool OnReceive, string? Description, List<int> DestinationIds);
+record RuleIn(string Name, int Priority, bool Enabled, string? MatchModality, string? MatchAeTitle, string? MatchReceivingAe, string? MatchBodyPart, string? MatchDescriptionPattern, string? MatchReferringPattern, bool OnReceive, string? Description, List<int> DestinationIds,
+    int? PriorCount = null, List<string>? PriorModalities = null, int? PriorMaxAgeYears = null, string? PriorDescriptionPattern = null,
+    bool OnOrder = false);
 
 // StudyEndpoints
-record StudySummary(int Id, string StudyUid, DateOnly? StudyDate, string? Accession, string? Description, string? Modality, string PatientId, string? PatientName, DateOnly? BirthDate, int SeriesCount, int InstanceCount);
+record StudySummary(int Id, string StudyUid, DateOnly? StudyDate, string? Accession, string? Description, string? Modality, string PatientId, string? PatientName, DateOnly? BirthDate, int SeriesCount, int InstanceCount,
+    List<string> Modalities, string PatientIssuer, bool PatientIdMissing);
 record StatsResult(long TotalPatients, long TotalStudies, long TotalSeries, long TotalInstances, long TotalBytes,
     long RoutesOk, long RoutesFailed, long RoutesQueued,
     long RemotePublished, long RemoteClaimed, long RemoteDelivered);
