@@ -1,0 +1,15 @@
+// Copy to ./dicomtestkit.json (or ~/.dicomtestkit/config.json) and edit.
+// Built-in targets (archive, archive-qr, remote-1..3, test-pacs-1..3) match the Aspire dev environment;
+// entries here add to or override them.
+{
+  "callingAe": "DTK_SCU",          // AE title this tool presents
+  "listenAe": "DTK_SCP",           // local receive PACS (`ui`, `get --via-move`)
+  "listenPort": 11199,
+  "hl7Host": "localhost",          // archive MLLP listener for `scenario --order`
+  "hl7Port": 2575,
+  "targets": {
+    "lab-pacs":   { "ae": "LAB_PACS",    "host": "10.0.0.50",        "port": 104 },
+    "staging":    { "ae": "ARCHIVE_SCP", "host": "archive-staging",  "port": 11112 },
+    "staging-qr": { "ae": "ARCHIVE_QR",  "host": "archive-staging",  "port": 11120 }
+  }
+}

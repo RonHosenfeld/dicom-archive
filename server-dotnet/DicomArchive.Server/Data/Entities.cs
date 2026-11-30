@@ -65,6 +65,7 @@ public class Instance
     public long? SizeBytes { get; set; }
     public string? Sha256 { get; set; }
     public string? TransferSyntax { get; set; }
+    public string? SopClassUid { get; set; }
     public int? Rows { get; set; }
     public int? Columns { get; set; }
     public DateTime? ReceivedAt { get; set; }

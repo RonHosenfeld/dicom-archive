@@ -472,9 +472,9 @@ public class RouterService(
 
             if (prepared.Count == 0) return;
 
-            var results = await CStoreBatchAsync(
+            var results = await DicomSender.CStoreBatchAsync(
                 prepared.Select(p => p.File).ToList(),
-                dest.AeTitle, dest.Host, dest.Port);
+                DicomSender.RouterCallingAe, dest.AeTitle, dest.Host, dest.Port);
 
             for (int i = 0; i < prepared.Count; i++)
             {
@@ -613,53 +613,6 @@ public class RouterService(
         logger.LogInformation("Manual remote route: study={StudyUid} → agent={Agent} dest={DestId} ({Rows} row)",
             studyUid, dest.RemoteAgentAe, dest.Id, n);
         return n;
-    }
-
-    // ── C-STORE SCU ───────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Sends multiple DICOM files on a single association to reduce TCP overhead.
-    /// Returns one result per file in the same order as the input list.
-    /// </summary>
-    private async Task<List<(bool Ok, string? Error)>> CStoreBatchAsync(
-        List<DicomFile> files, string aeTitle, string host, int port)
-    {
-        var results = new (bool Ok, string? Error)[files.Count];
-        // Default all to failure in case association fails before any response
-        for (int i = 0; i < results.Length; i++)
-            results[i] = (false, "No response");
-
-        var client = DicomClientFactory.Create(host, port, false, "ARCHIVE_SCU", aeTitle);
-        client.NegotiateAsyncOps();
-
-        for (int i = 0; i < files.Count; i++)
-        {
-            var index = i; // capture for closure
-            var request = new DicomCStoreRequest(files[i]);
-            request.OnResponseReceived = (req, response) =>
-            {
-                results[index] = response.Status == DicomStatus.Success
-                    ? (true, null)
-                    : (false, $"C-STORE status: {response.Status}");
-            };
-            await client.AddRequestAsync(request);
-        }
-
-        try
-        {
-            await client.SendAsync();
-        }
-        catch (Exception ex)
-        {
-            // Mark any entries that didn't get a response as association failure
-            for (int i = 0; i < results.Length; i++)
-            {
-                if (!results[i].Ok && results[i].Error == "No response")
-                    results[i] = (false, $"Association failed: {ex.Message}");
-            }
-        }
-
-        return results.ToList();
     }
 
     // ── C-ECHO (connectivity test) ────────────────────────────────────────────

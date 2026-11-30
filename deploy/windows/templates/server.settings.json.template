@@ -41,6 +41,14 @@
   "HL7_PRIOR_LEAD_HOURS": "12",
   "HL7_TIMEZONE": "",
 
+  // DICOM Query/Retrieve SCP (C-FIND / C-MOVE / C-GET) for viewers and PACS. See INSTALL.md.
+  // C-MOVE destinations are the enabled direct-mode Destinations, matched by AE title.
+  "QR_ENABLED": "false",
+  "QR_AE_TITLE": "ARCHIVE_QR",
+  "QR_LISTEN_PORT": "11120",
+  "QR_ALLOWED_CALLING_AES": "",
+  "QR_MAX_RESULTS": "500",
+
   // Folders under which existing archives may be registered for bulk import
   // (comma-separated). Empty disables bulk import.
   "IMPORT_ALLOWED_ROOTS": ""

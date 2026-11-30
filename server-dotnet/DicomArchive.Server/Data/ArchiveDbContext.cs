@@ -89,6 +89,7 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(i => i.SizeBytes).HasColumnName("size_bytes");
             e.Property(i => i.Sha256).HasColumnName("sha256");
             e.Property(i => i.TransferSyntax).HasColumnName("transfer_syntax");
+            e.Property(i => i.SopClassUid).HasColumnName("sop_class_uid");
             e.Property(i => i.Rows).HasColumnName("rows");
             e.Property(i => i.Columns).HasColumnName("columns");
             e.Property(i => i.ReceivedAt).HasColumnName("received_at");

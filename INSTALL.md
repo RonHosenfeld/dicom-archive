@@ -90,7 +90,7 @@ deployments where each site has its own agent with its own AE title and routing 
 | Service | Purpose | Port |
 |---------|---------|------|
 | `DicomArchiveAgent` | DICOM SCP: receives images from modalities | 11112 |
-| `DicomArchiveServer` | Web UI, REST API, agent registry, routing engine | 8080 (HL7: 2575) |
+| `DicomArchiveServer` | Web UI, REST API, agent registry, routing engine, Query/Retrieve | 8080 (HL7: 2575, Q/R: 11120) |
 | PostgreSQL (yours) | Metadata and configuration database | 5432 |
 
 The server and the agent can share one machine, or agents can run on other Windows
@@ -131,6 +131,7 @@ macOS or Linux with the .NET 10 SDK and `git`, to produce release zips. See
 - Port **11112** (each agent's `LISTEN_PORT`) must be reachable from your modality/PACS network
 - Port **8080** must be reachable from browsers and from agents on other machines
 - Port **2575** only if the HL7 order interface is enabled
+- Port **11120** only if the DICOM Query/Retrieve service is enabled
 - The installer adds Windows Firewall rules for 8080 and each agent port (group *DICOM Archive*)
 
 ### Minimum hardware
@@ -626,6 +627,15 @@ echoscu -aec ARCHIVE_SCP <archive-host> 11112
 storescu -aec ARCHIVE_SCP <archive-host> 11112 /path/to/test.dcm
 ```
 
+Or, from a development machine, the repository's test toolkit (`tools/README.md`) can send
+local folders (optionally anonymized) and realistic synthetic exams, including
+mammography with tomosynthesis:
+
+```bash
+dicomtestkit send ./exports/case1 --anonymize --to ARCHIVE_SCP@archive-host:11112
+dicomtestkit gen --type mg-dbt --scale tiny --to ARCHIVE_SCP@archive-host:11112
+```
+
 ---
 
 ## 9. Configuring Routing Rules
@@ -774,6 +784,46 @@ recorded as an identity conflict and blocks priors until reviewed.
 **Monitoring:** `GET /api/orders` (each order with its prior requests and their status),
 `GET /api/hl7/messages?status=error` (rejected messages, with reason),
 `GET /api/hl7/messages/{id}` (raw message).
+
+### Query/Retrieve for viewers and PACS (C-FIND / C-MOVE / C-GET)
+
+The server can answer DICOM queries and retrieves, so a viewer or another PACS can search
+the archive and pull studies without the web UI.
+
+```env
+QR_ENABLED=true
+QR_AE_TITLE=ARCHIVE_QR          # the called AE title clients must use
+QR_LISTEN_PORT=11120
+QR_ALLOWED_CALLING_AES=          # e.g. VIEWER1,READING_PACS; empty = any
+QR_MAX_RESULTS=500               # C-FIND matches returned per query
+```
+
+Open the port like the HL7 one:
+
+```powershell
+New-NetFirewallRule -DisplayName 'DICOM Archive - Server Query/Retrieve (TCP 11120)' -Group 'DICOM Archive' `
+  -Direction Inbound -Protocol TCP -LocalPort 11120 -Action Allow
+```
+
+- **C-FIND:** Patient Root and Study Root, PATIENT / STUDY / SERIES / IMAGE levels.
+  Wildcards (`*`, `?`) and date ranges work; names, descriptions and physicians match
+  case-insensitively. `ModalitiesInStudy` and the *Number of … Related …* counts are
+  computed. Only fully stored instances are visible.
+- **C-MOVE:** the destination AE title must be an **enabled, direct-mode Destination**
+  (Destinations page); anything else is refused with *Move Destination unknown*
+  (A801). The destination's coercion settings apply. Sub-operations use `QR_AE_TITLE`
+  as the calling AE.
+- **C-GET:** images are returned on the same association; the client must propose the
+  storage SOP classes it wants (`getscu` and most viewers do).
+- SOP Class UIDs are indexed for images received since this version; IMAGE-level
+  results for older images leave SOP Class UID empty.
+
+Quick test from any machine with the test toolkit (see `tools/README.md`) or dcmtk:
+
+```bash
+dicomtestkit find --to ARCHIVE_QR@archive-host:11120 --patient-id 12345
+findscu -S -aec ARCHIVE_QR archive-host 11120 -k QueryRetrieveLevel=STUDY -k PatientID=12345 -k StudyInstanceUID
+```
 
 ---
 
@@ -1100,7 +1150,8 @@ dicom-archive/
 │   ├── build-release.sh        Builds the Windows release zip
 │   ├── scripts/                Install / Update / Uninstall PowerShell scripts
 │   └── templates/              Config file and service wrapper templates
-├── tests/                      Server unit tests
+├── tests/                      Server and test-toolkit unit tests
+├── tools/DicomTestKit/         Test toolkit: send/generate/scenarios/test PACS/query-retrieve (dev only)
 └── INSTALL.md                  This document
 ```
 
@@ -1113,6 +1164,7 @@ dicom-archive/
 | 11112 | TCP | DICOM SCP (agent) | Inbound from modalities | One port per agent instance (`LISTEN_PORT`) |
 | 8080 | TCP | Web UI + REST API (server) | Inbound from browsers/agents | Restrict to internal network (`Urls`) |
 | 2575 | TCP | HL7 MLLP (server) | Inbound from RIS / interface engine | Only when `HL7_ENABLED`; firewall rule added manually |
+| 11120 | TCP | DICOM Query/Retrieve (server) | Inbound from viewers / PACS | Only when `QR_ENABLED`; firewall rule added manually |
 | 5432 | TCP | Postgres | Server → Postgres | Keep closed to everything except the server |
 
 > **Security note:** Port 8080 has no authentication in the current version.

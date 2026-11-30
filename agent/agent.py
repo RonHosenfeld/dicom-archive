@@ -229,8 +229,8 @@ def validate(ds, size: int) -> tuple[bool, str]:
 
     modality = str(getattr(ds, "Modality", ""))
     if modality == "MG":
-        if not getattr(ds, "Laterality", None):
-            logger.warning("Mammo image missing Laterality tag")
+        if not (getattr(ds, "Laterality", None) or getattr(ds, "ImageLaterality", None)):
+            logger.warning("Mammo image missing Laterality / ImageLaterality tag")
         if not getattr(ds, "ViewPosition", None):
             logger.warning("Mammo image missing ViewPosition tag")
 
@@ -303,13 +303,15 @@ def handle_store(event):
             # Series-level
             "series_number":        int(getattr(ds, "SeriesNumber", 0) or 0) or None,
             "series_description":   str(getattr(ds, "SeriesDescription", "") or "") or None,
-            "laterality":           str(getattr(ds, "Laterality", "") or "") or None,
+            # MG equipment usually sends only ImageLaterality (0020,0062), not series Laterality.
+            "laterality":           str(getattr(ds, "Laterality", "") or getattr(ds, "ImageLaterality", "") or "") or None,
             "view_position":        str(getattr(ds, "ViewPosition", "") or "") or None,
             # Instance-level
             "instance_number":      int(getattr(ds, "InstanceNumber", 0) or 0) or None,
             "transfer_syntax":      str(getattr(ds.file_meta, "TransferSyntaxUID", "") or "") or None,
             "rows":                 int(getattr(ds, "Rows", 0) or 0) or None,
             "columns":              int(getattr(ds, "Columns", 0) or 0) or None,
+            "sop_class_uid":        str(getattr(ds, "SOPClassUID", "") or "") or None,
         }
 
         # ── Durably stage (fsync) — only after this may we report success ──

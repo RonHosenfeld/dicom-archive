@@ -29,6 +29,11 @@ var server = builder.AddDotnetProject("dicom-server", "../../server-dotnet/Dicom
     .WithEnvironment("STORAGE_BACKEND",  "azure")
     .WithEnvironment("AZURE_CONTAINER",  "dicom-files")
     .WithEnvironment("AGENT_API_KEY",    agentApiKey)
+    .WithEnvironment("HL7_ENABLED",      "true")          // MLLP on 2575: `dicomtestkit scenario --order`
+    .WithEnvironment("HL7_LISTEN_PORT",  "2575")
+    .WithEnvironment("QR_ENABLED",       "true")          // Query/Retrieve SCP: `dicomtestkit find --to archive-qr`
+    .WithEnvironment("QR_AE_TITLE",      "ARCHIVE_QR")
+    .WithEnvironment("QR_LISTEN_PORT",   "11120")
     .WithHttpEndpoint(port: 8080, name: "web");
 
 // ── Python Ingest Agent (native process) ────────────────────────────────────
@@ -68,7 +73,8 @@ for (int i = 1; i <= 3; i++)
         .WithEnvironment("SEQ_URL",                       seq.GetEndpoint("http"));
 }
 
-// ── Test PACS (lightweight DICOM sinks for verifying remote routing) ────────
+// ── Test PACS (DicomTestKit `pacs`: Storage + Query/Retrieve SCP) ──────────
+// Each stores what it receives under data/test-pacs-N so it can also answer C-FIND / C-MOVE / C-GET.
 var testPacsPorts = new List<(string Name, string AeTitle, int DicomPort, int HttpPort)>();
 for (int i = 1; i <= 3; i++)
 {
@@ -76,14 +82,22 @@ for (int i = 1; i <= 3; i++)
     var aeTitle = $"TEST_PACS_{i}";
     var dicomHostPort = 10103 + i; // 10104, 10105, 10106
     var httpHostPort = 18080 + i;  // 18081, 18082, 18083
+    var storeDir = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", "..", "data", pacsName));
 
-    builder.AddExecutable(pacsName, "bash", "../../tools/test-pacs", "run.sh")
+    builder.AddDotnetProject(pacsName, "../../tools/DicomTestKit/DicomTestKit/DicomTestKit.csproj")
+        .WithArgs("pacs", "--store-dir", storeDir)
         .WithEnvironment("AE_TITLE",     aeTitle)
         .WithEnvironment("LISTEN_PORT",  dicomHostPort.ToString())
         .WithEnvironment("HTTP_PORT",    httpHostPort.ToString());
 
     testPacsPorts.Add((pacsName, aeTitle, dicomHostPort, httpHostPort));
 }
+
+// ── DicomTestKit web UI (send / generate / scenarios / query-retrieve) ──────
+// http://localhost:8090. Its embedded receive PACS is DTK_SCP on 11199.
+builder.AddDotnetProject("dicom-testkit", "../../tools/DicomTestKit/DicomTestKit/DicomTestKit.csproj")
+    .WithArgs("ui", "--port", "8090")
+    .WaitFor(server);
 
 // Inject test-pacs URLs into the server so it can proxy browser requests
 for (int i = 0; i < testPacsPorts.Count; i++)

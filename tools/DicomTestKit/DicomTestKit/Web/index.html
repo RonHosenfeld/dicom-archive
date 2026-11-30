@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DicomTestKit</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #667085; --border: #dfe3ea;
+    --accent: #2f6fde; --accent-text: #ffffff; --ok: #1f8a4c; --warn: #b26a00; --err: #c0362c; --code: #f1f3f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --panel: #1c2027; --text: #e4e7ec; --muted: #98a2b3; --border: #2d333d;
+            --accent: #5b8ff0; --accent-text: #0d1117; --ok: #4cc27f; --warn: #e8a33d; --err: #f07167; --code: #242a33; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 650; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  nav { display: flex; gap: 2px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--border); overflow-x: auto; }
+  nav button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 14px; color: var(--muted); font: inherit; cursor: pointer; white-space: nowrap; }
+  nav button.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  main { padding: 18px 20px 300px; max-width: 1400px; }
+  section.tab { display: none; } section.tab.active { display: block; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 14px; }
+  .card h2 { font-size: 15px; margin: 0 0 4px; } .card p.help { color: var(--muted); margin: 0 0 12px; font-size: 13px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 14px; }
+  label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+  label.check { flex-direction: row; align-items: center; gap: 6px; color: var(--text); font-size: 13px; }
+  input, select, textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+  textarea { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; width: 100%; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  button.btn { font: inherit; border: 1px solid var(--border); background: var(--panel); color: var(--text); padding: 6px 14px; border-radius: 6px; cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
+  button.btn:disabled { opacity: .5; cursor: default; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.uid { font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
+  tr.click { cursor: pointer; } tr.click:hover td { background: var(--code); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); }
+  .pill.running { color: var(--accent); border-color: var(--accent); } .pill.succeeded { color: var(--ok); border-color: var(--ok); }
+  .pill.failed, .pill.cancelled { color: var(--err); border-color: var(--err); }
+  .muted { color: var(--muted); } .ok { color: var(--ok); } .err { color: var(--err); } .warnc { color: var(--warn); }
+  .timeline { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 2px; }
+  .timeline span { background: var(--code); border-radius: 6px; padding: 2px 8px; font-size: 12px; }
+  .timeline span.cur { outline: 1px solid var(--accent); }
+  #jobdock { position: fixed; left: 0; right: 0; bottom: 0; height: 260px; background: var(--panel); border-top: 1px solid var(--border); display: flex; flex-direction: column; z-index: 6; }
+  #jobdock.min { height: 38px; }
+  #jobdock .bar { display: flex; align-items: center; gap: 10px; padding: 6px 16px; border-bottom: 1px solid var(--border); }
+  #joblog { flex: 1; overflow: auto; margin: 0; padding: 8px 16px; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; background: var(--code); }
+  #joblog .detail { color: var(--muted); } #joblog .heading { color: var(--accent); font-weight: 600; } #joblog .success { color: var(--ok); }
+  #joblog .warn { color: var(--warn); } #joblog .error { color: var(--err); }
+  .thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; margin-top: 10px; }
+  .thumb { border: 1px solid var(--border); border-radius: 6px; padding: 6px; cursor: pointer; background: #000; color: #ddd; font-size: 11px; }
+  .thumb img { width: 100%; height: 170px; object-fit: contain; display: block; }
+  #viewer { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: none; z-index: 20; align-items: center; justify-content: center; flex-direction: column; gap: 10px; color: #eee; }
+  #viewer img { max-width: 92vw; max-height: 80vh; }
+  .echo { font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>DicomTestKit</h1><div class="sub" id="cfginfo"></div></div>
+  <div style="flex:1"></div>
+  <label>Send to
+    <select id="target"></select>
+  </label>
+  <button class="btn" onclick="echo('target')">Echo</button>
+  <span class="echo" id="echoResult"></span>
+</header>
+<nav id="tabs"></nav>
+<main>
+
+<section class="tab" id="tab-gen">
+  <div class="card">
+    <h2>Generate realistic synthetic exams</h2>
+    <p class="help">Procedural phantoms with realistic sizes and tags. Mammography includes FFDM, tomosynthesis (DBT), synthesized 2D and projections; the Hologic flavor mimics Hologic series naming and private tomo objects. Reusing a patient ID gives the same patient and the same breasts every time.</p>
+    <div class="grid">
+      <label>Exam type <select id="g-type"></select></label>
+      <label>Vendor flavor <select id="g-vendor"></select></label>
+      <label>Scale <select id="g-scale"></select></label>
+      <label>Pixels <select id="g-pattern"></select></label>
+      <label>Number of exams <input id="g-count" type="number" value="1" min="1"></label>
+      <label>Patient ID (optional) <input id="g-pid" placeholder="new patient each exam"></label>
+      <label>Patient name <input id="g-pname" placeholder="Family^Given"></label>
+      <label>Issuer <input id="g-issuer" value="DTK"></label>
+      <label>Study date <input id="g-date" value="today" placeholder="today, -1y, 2024-05-01"></label>
+      <label>Seed <input id="g-seed" type="number" placeholder="random"></label>
+      <label>Compression <select id="g-compress"><option>none</option><option>rle</option></select></label>
+      <label>Write to folder instead <input id="g-out" placeholder="(send to target)"></label>
+    </div>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="g-proj"> Tomo projections</label>
+      <label class="check"><input type="checkbox" id="g-hpriv"> Hologic private tomo (SC)</label>
+      <label class="check"><input type="checkbox" id="g-proc"> Projections For Processing</label>
+      <label class="check"><input type="checkbox" id="g-noffdm"> DBT without FFDM</label>
+      <label class="check"><input type="checkbox" id="g-new"> New finding</label>
+    </div>
+    <div class="row"><button class="btn primary" onclick="runGen()">Generate &amp; send</button>
+      <span class="muted">Full-scale DBT screening is about 2 GB; use Tiny for quick checks.</span></div>
+  </div>
+</section>
+
+<section class="tab" id="tab-scen">
+  <div class="card">
+    <h2>Patient histories (priors + current)</h2>
+    <p class="help">Creates patients with a timeline of exams to test routing and prior selection. Priors are sent oldest first, then the current exam; optionally an HL7 order is sent for the current exam first.</p>
+    <div class="grid">
+      <label>Scenario <select id="s-name" onchange="showScenario()"></select></label>
+      <label>Patients <input id="s-patients" type="number" value="1" min="1"></label>
+      <label>Patient ID (single patient) <input id="s-pid"></label>
+      <label>Issuer <input id="s-issuer" value="DTK"></label>
+      <label>Send <select id="s-send"><option>all</option><option>priors</option><option>current</option><option>none</option></select></label>
+      <label>Scale <select id="s-scale"></select></label>
+      <label>Vendor override <select id="s-vendor"><option value="">(per scenario)</option></select></label>
+      <label>Real priors from library <select id="s-lib"><option value="">(synthetic)</option></select></label>
+      <label>HL7 MLLP host:port <input id="s-hl7"></label>
+      <label>Anchor date <input id="s-today" value="today"></label>
+      <label>Seed <input id="s-seed" type="number" placeholder="random"></label>
+      <label>Delay between exams (s) <input id="s-delay" type="number" value="0" min="0"></label>
+    </div>
+    <div class="timeline" id="s-timeline"></div>
+    <div class="muted" id="s-desc"></div>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="s-order"> Send HL7 order for the current exam first</label>
+      <label class="check"><input type="checkbox" id="s-orderonly"> Order only (no current images)</label>
+      <label class="check"><input type="checkbox" id="s-variants"> Identity edge cases</label>
+      <label class="check"><input type="checkbox" id="s-custom" onchange="toggleCustom()"> Custom JSON</label>
+    </div>
+    <textarea id="s-json" rows="12" style="display:none;margin-top:10px"></textarea>
+    <div class="row"><button class="btn" onclick="runScenario(true)">Preview plan</button>
+      <button class="btn primary" onclick="runScenario(false)">Run scenario</button></div>
+  </div>
+</section>
+
+<section class="tab" id="tab-send">
+  <div class="card">
+    <h2>Send local files</h2>
+    <p class="help">Files, folders (searched recursively), .zip archives or DICOMDIR media on this machine. Re-identify to send real data anonymously, or put it onto a test patient to create priors.</p>
+    <label>Paths (one per line)<textarea id="f-paths" rows="3" placeholder="/Users/me/Downloads/case1&#10;~/exports/old-pacs.zip"></textarea></label>
+    <div class="row"><button class="btn" onclick="scan()">Scan</button><span class="muted" id="f-scaninfo"></span></div>
+    <div id="f-studies"></div>
+    <div class="grid" style="margin-top:12px">
+      <label>As test patient ID <input id="f-asid" placeholder="(fake patient per original)"></label>
+      <label>As patient name <input id="f-asname" placeholder="Family^Given"></label>
+      <label>Issuer <input id="f-issuer" value="DTK"></label>
+      <label>First study date <input id="f-first" placeholder="e.g. -3y (keep intervals)"></label>
+      <label>Parallel associations <input id="f-par" type="number" value="4" min="1"></label>
+      <label>Seed <input id="f-seed" type="number" placeholder="random"></label>
+      <label>Write to folder instead <input id="f-out" placeholder="(send to target)"></label>
+    </div>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="f-anon" checked> Re-identify (fake patient, new UIDs, shifted dates)</label>
+      <label class="check"><input type="checkbox" id="f-private"> Keep private tags</label>
+    </div>
+    <div class="row"><button class="btn primary" onclick="runSend()">Send</button></div>
+  </div>
+</section>
+
+<section class="tab" id="tab-qr">
+  <div class="card">
+    <h2>Query / Retrieve</h2>
+    <p class="help">C-FIND against the archive's Q/R service or any PACS, then C-MOVE to a destination, C-GET to a folder, or retrieve into this tool's receive PACS.</p>
+    <div class="grid">
+      <label>PACS <select id="q-target"></select></label>
+      <label>Level <select id="q-level"><option>study</option><option>patient</option><option>series</option><option>image</option></select></label>
+      <label>Patient ID <input id="q-pid" placeholder="SYN* allowed"></label>
+      <label>Name <input id="q-name" placeholder="Smith*"></label>
+      <label>Accession <input id="q-acc"></label>
+      <label>Modality <input id="q-mod" placeholder="MG"></label>
+      <label>Study date <input id="q-date" placeholder="-2y- or 20240101-20241231"></label>
+      <label>Description <input id="q-desc" placeholder="*TOMO*"></label>
+      <label>Study UID <input id="q-study"></label>
+    </div>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="q-proot"> Patient Root</label>
+      <button class="btn primary" onclick="find()">Find</button><span class="muted" id="q-info"></span>
+    </div>
+    <div id="q-results" style="margin-top:10px"></div>
+    <div class="row" id="q-actions" style="display:none">
+      <label>Move to AE <input id="q-dest" list="aes" placeholder="TEST_PACS_1"></label>
+      <button class="btn" onclick="move()">C-MOVE selected</button>
+      <button class="btn" onclick="retrieve(false)">C-GET selected</button>
+      <button class="btn" onclick="retrieve(true)">Retrieve here (C-MOVE to receive PACS)</button>
+      <datalist id="aes"></datalist>
+    </div>
+  </div>
+</section>
+
+<section class="tab" id="tab-recv">
+  <div class="card">
+    <h2>Receive</h2>
+    <p class="help" id="r-info"></p>
+    <div class="row" style="margin-top:0"><button class="btn" onclick="clearPacs()">Clear feed</button><span class="muted" id="r-stats"></span></div>
+    <div id="r-studies" style="margin-top:10px"></div>
+    <div id="r-instances"></div>
+  </div>
+</section>
+
+<section class="tab" id="tab-lib">
+  <div class="card">
+    <h2>Public de-identified studies (TCIA)</h2>
+    <p class="help" id="l-info">Real studies from The Cancer Imaging Archive, cached locally and always re-identified when sent. Check each collection's license before use.</p>
+    <div id="l-entries"></div>
+  </div>
+</section>
+
+<section class="tab" id="tab-jobs">
+  <div class="card"><h2>Jobs</h2><div id="j-list"></div></div>
+</section>
+
+</main>
+
+<div id="jobdock" class="min">
+  <div class="bar"><strong id="jobtitle">No job yet</strong><span id="jobstatus"></span><div style="flex:1"></div>
+    <button class="btn" id="jobcancel" onclick="cancelJob()" disabled>Cancel</button>
+    <button class="btn" onclick="toggleDock()">▾▴</button></div>
+  <pre id="joblog"></pre>
+</div>
+<div id="viewer" onclick="if(event.target.id==='viewer')this.style.display='none'">
+  <img id="v-img"><div><input type="range" id="v-frame" min="0" max="0" value="0" style="width:360px" oninput="viewFrame()"> <span id="v-label"></span></div>
+  <div class="muted">click outside the image to close</div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmtBytes = b => b >= 1<<30 ? (b/(1<<30)).toFixed(2)+' GB' : b >= 1<<20 ? (b/(1<<20)).toFixed(1)+' MB' : b >= 1024 ? Math.round(b/1024)+' KB' : b+' B';
+const val = id => { const v = $(id).value.trim(); return v === '' ? null : v; };
+const num = id => { const v = $(id).value.trim(); return v === '' ? null : Number(v); };
+let info = null, currentJob = null, jobSeq = 0, jobTimer = null;
+
+async function api(method, url, body) {
+  const r = await fetch(url, { method, headers: body ? {'Content-Type':'application/json'} : {}, body: body ? JSON.stringify(body) : undefined });
+  const data = r.headers.get('content-type')?.includes('json') ? await r.json() : null;
+  if (!r.ok) throw new Error(data?.error || r.statusText);
+  return data;
+}
+
+const TABS = [['gen','Generate'],['scen','Scenarios'],['send','Send files'],['qr','Query / Retrieve'],['recv','Receive'],['lib','Library'],['jobs','Jobs']];
+function showTab(id) {
+  document.querySelectorAll('section.tab').forEach(s => s.classList.toggle('active', s.id === 'tab-'+id));
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
+  location.hash = id;
+  if (id === 'recv') refreshPacs(); if (id === 'jobs') refreshJobs(); if (id === 'lib') refreshLibrary();
+}
+
+function fillSelect(id, items, selected) {
+  $(id).innerHTML += items.map(i => typeof i === 'string' ? `<option ${i===selected?'selected':''}>${esc(i)}</option>`
+    : `<option value="${esc(i.value)}" ${i.value===selected?'selected':''}>${esc(i.label)}</option>`).join('');
+}
+
+async function init() {
+  $('tabs').innerHTML = TABS.map(([id, label]) => `<button data-tab="${id}" onclick="showTab('${id}')">${label}</button>`).join('');
+  info = await api('GET', '/api/info');
+  $('cfginfo').textContent = `calling AE ${info.callingAe} · ${info.config ?? 'built-in targets'}` + (info.localPacs ? ` · receiving as ${info.localPacs.ae}:${info.localPacs.port}` : '');
+  const targets = info.targets.map(t => ({ value: t.name, label: `${t.name} — ${t.aeTitle}@${t.host}:${t.port}` }));
+  fillSelect('target', targets, 'archive');
+  fillSelect('q-target', targets, 'archive-qr');
+  $('aes').innerHTML = info.targets.map(t => `<option value="${esc(t.aeTitle)}">`).join('');
+  fillSelect('g-type', info.examTypes, 'mg-dbt');
+  fillSelect('g-vendor', info.vendors); fillSelect('g-scale', info.scales, 'Full'); fillSelect('g-pattern', info.patterns);
+  fillSelect('s-scale', info.scales, 'Full'); fillSelect('s-vendor', info.vendors);
+  fillSelect('s-name', info.scenarios.map(s => s.name), 'mammo-history');
+  fillSelect('s-lib', info.library.entries.filter(e => e.cachedStudies > 0).map(e => ({ value: e.id, label: `${e.id} (${e.cachedStudies} cached)` })));
+  $('s-hl7').value = info.hl7;
+  $('r-info').textContent = info.localPacs
+    ? `Receive PACS ${info.localPacs.ae} listening on DICOM port ${info.localPacs.port}; files kept in ${info.localPacs.storeDir}. Add it as a routing destination, or use "Retrieve here".`
+    : 'The embedded receive PACS is off (started with --no-pacs).';
+  showScenario();
+  showTab(location.hash.slice(1) || 'gen');
+  setInterval(() => { if ($('tab-recv').classList.contains('active')) refreshPacs(); }, 3000);
+}
+
+async function echo(selectId) {
+  $('echoResult').textContent = '…';
+  try {
+    const r = await api('POST', '/api/echo', { target: $(selectId).value });
+    $('echoResult').innerHTML = r.ok ? `<span class="ok">✓ ${esc(r.target)} ${r.ms} ms</span>` : `<span class="err">✗ ${esc(r.message)}</span>`;
+  } catch (e) { $('echoResult').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+// ── Jobs ─────────────────────────────────────────────────────────────────
+async function startJob(url, body) {
+  try {
+    const job = await api('POST', url, body);
+    followJob(job.id, job.title);
+  } catch (e) { alert(e.message); }
+}
+function followJob(id, title) {
+  currentJob = id; jobSeq = 0; $('joblog').innerHTML = ''; $('jobtitle').textContent = title;
+  $('jobdock').classList.remove('min'); $('jobcancel').disabled = false;
+  clearInterval(jobTimer); jobTimer = setInterval(pollJob, 700); pollJob();
+}
+async function pollJob() {
+  if (!currentJob) return;
+  const r = await api('GET', `/api/jobs/${currentJob}?since=${jobSeq}`);
+  const log = $('joblog'), atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
+  for (const l of r.lines) { log.insertAdjacentHTML('beforeend', `<div class="${l.level}">${esc(l.text)}</div>`); jobSeq = l.seq; }
+  if (atBottom) log.scrollTop = log.scrollHeight;
+  $('jobstatus').innerHTML = `<span class="pill ${r.job.status}">${r.job.status}</span>`;
+  if (r.job.status !== 'running') { clearInterval(jobTimer); $('jobcancel').disabled = true; if (r.result) showResult(r.result); }
+}
+function showResult(result) {
+  $('joblog').insertAdjacentHTML('beforeend', `<div class="detail">${esc(JSON.stringify(result, null, 2))}</div>`);
+}
+async function cancelJob() { if (currentJob) await api('POST', `/api/jobs/${currentJob}/cancel`); }
+function toggleDock() { $('jobdock').classList.toggle('min'); }
+async function refreshJobs() {
+  const jobs = await api('GET', '/api/jobs');
+  $('j-list').innerHTML = jobs.length === 0 ? '<p class="muted">No jobs yet.</p>' : `<table><tr><th>Started</th><th>Job</th><th>Status</th><th class="num">Log lines</th></tr>` +
+    jobs.map(j => `<tr class="click" onclick="followJob('${j.id}', '${esc(j.title).replace(/'/g, "&#39;")}')"><td>${new Date(j.startedAt).toLocaleTimeString()}</td><td>${esc(j.title)}</td><td><span class="pill ${j.status}">${j.status}</span></td><td class="num">${j.lines}</td></tr>`).join('') + '</table>';
+}
+
+// ── Generate ─────────────────────────────────────────────────────────────
+function runGen() {
+  startJob('/api/jobs/gen', {
+    type: $('g-type').value, vendor: $('g-vendor').value, scale: $('g-scale').value, pattern: $('g-pattern').value,
+    count: num('g-count'), patientId: val('g-pid'), patientName: val('g-pname'), issuer: val('g-issuer'), date: val('g-date'),
+    seed: num('g-seed'), compress: $('g-compress').value, outDir: val('g-out'), target: $('target').value,
+    projections: $('g-proj').checked, hologicPrivate: $('g-hpriv').checked, forProcessing: $('g-proc').checked,
+    noFfdm: $('g-noffdm').checked, newFinding: $('g-new').checked,
+  });
+}
+
+// ── Scenarios ────────────────────────────────────────────────────────────
+function showScenario() {
+  const s = info.scenarios.find(x => x.name === $('s-name').value);
+  if (!s) return;
+  $('s-desc').textContent = s.description;
+  $('s-timeline').innerHTML = s.exams.map(e => `<span class="${e.current ? 'cur' : ''}">${esc(e.offset)} · ${esc(e.type)}${e.current ? ' · current' : ''}${e.newFinding ? ' · new finding' : ''}</span>`).join('');
+  if (!$('s-custom').checked) $('s-json').value = s.json;
+}
+function toggleCustom() { $('s-json').style.display = $('s-custom').checked ? 'block' : 'none'; if (!$('s-custom').checked) showScenario(); }
+function runScenario(dryRun) {
+  startJob('/api/jobs/scenario', {
+    name: $('s-name').value, json: $('s-custom').checked ? $('s-json').value : null,
+    patients: num('s-patients'), patientId: val('s-pid'), issuer: val('s-issuer'), send: $('s-send').value,
+    scale: $('s-scale').value, vendor: $('s-vendor').value || null, libraryPriors: $('s-lib').value || null,
+    order: $('s-order').checked, orderOnly: $('s-orderonly').checked, hl7: val('s-hl7'), identityVariants: $('s-variants').checked,
+    today: val('s-today'), seed: num('s-seed'), delaySeconds: num('s-delay'), target: $('target').value, dryRun,
+  });
+}
+
+// ── Send files ───────────────────────────────────────────────────────────
+const paths = () => $('f-paths').value.split('\n').map(s => s.trim()).filter(Boolean);
+async function scan() {
+  $('f-scaninfo').textContent = 'scanning…'; $('f-studies').innerHTML = '';
+  try {
+    const r = await api('POST', '/api/scan', { paths: paths() });
+    $('f-scaninfo').textContent = `${r.files} instance(s), ${fmtBytes(r.bytes)}, ${r.studies.length} study(ies)` + (r.skipped ? `; ${r.skipped} non-DICOM file(s) skipped` : '');
+    $('f-studies').innerHTML = `<table><tr><th>Patient ID</th><th>Name</th><th>Date</th><th>Mod</th><th>Accession</th><th class="num">Series</th><th class="num">Images</th><th class="num">Size</th><th>Description</th></tr>` +
+      r.studies.map(s => `<tr><td>${esc(s.patientId)}</td><td>${esc(s.patientName)}</td><td>${esc(s.studyDate)}</td><td>${esc(s.modalities)}</td><td>${esc(s.accession)}</td><td class="num">${s.series}</td><td class="num">${s.instances}</td><td class="num">${fmtBytes(s.bytes)}</td><td>${esc(s.description)}</td></tr>`).join('') + '</table>';
+  } catch (e) { $('f-scaninfo').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+function runSend() {
+  startJob('/api/jobs/send', {
+    paths: paths(), target: $('target').value, anonymize: $('f-anon').checked, asPatientId: val('f-asid'), asPatientName: val('f-asname'),
+    issuer: val('f-issuer'), firstDate: val('f-first'), keepPrivate: $('f-private').checked, parallel: num('f-par'), seed: num('f-seed'), outDir: val('f-out'),
+  });
+}
+
+// ── Query / Retrieve ─────────────────────────────────────────────────────
+let qrRows = [], qrLevel = 'STUDY';
+const COLS = {
+  PATIENT: ['PatientID','IssuerOfPatientID','PatientName','PatientBirthDate','PatientSex','NumberOfPatientRelatedStudies'],
+  STUDY: ['PatientID','PatientName','StudyDate','AccessionNumber','ModalitiesInStudy','NumberOfStudyRelatedSeries','NumberOfStudyRelatedInstances','StudyDescription','StudyInstanceUID'],
+  SERIES: ['SeriesNumber','Modality','Laterality','NumberOfSeriesRelatedInstances','SeriesDescription','SeriesInstanceUID'],
+  IMAGE: ['InstanceNumber','NumberOfFrames','SOPClassUID','SOPInstanceUID'],
+};
+async function find() {
+  $('q-info').textContent = 'querying…'; $('q-results').innerHTML = '';
+  try {
+    const r = await api('POST', '/api/find', { target: $('q-target').value, patientRoot: $('q-proot').checked, level: $('q-level').value,
+      patientId: val('q-pid'), name: val('q-name'), accession: val('q-acc'), modality: val('q-mod'), date: val('q-date'), description: val('q-desc'), study: val('q-study') });
+    qrRows = r.rows; qrLevel = r.level;
+    $('q-info').textContent = `${r.rows.length} ${r.level.toLowerCase()}(s) from ${r.target}`;
+    const cols = COLS[r.level];
+    $('q-results').innerHTML = `<table><tr><th><input type="checkbox" onchange="document.querySelectorAll('.qsel').forEach(c=>c.checked=this.checked)"></th>${cols.map(c => `<th>${c.replace(/NumberOf|Related/g,'').replace('Instances','Imgs')}</th>`).join('')}</tr>` +
+      r.rows.map((row, i) => `<tr><td><input type="checkbox" class="qsel" data-i="${i}"></td>${cols.map(c => `<td class="${c.endsWith('UID') ? 'uid' : ''}">${esc(row[c])}</td>`).join('')}</tr>`).join('') + '</table>';
+    $('q-actions').style.display = r.rows.length ? 'flex' : 'none';
+  } catch (e) { $('q-info').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+function selectedIds() {
+  return [...document.querySelectorAll('.qsel:checked')].map(c => qrRows[c.dataset.i])
+    .map(r => ({ patientId: qrLevel === 'PATIENT' ? r.PatientID : null, studyUid: r.StudyInstanceUID, seriesUid: qrLevel === 'SERIES' || qrLevel === 'IMAGE' ? r.SeriesInstanceUID : null, sopUid: qrLevel === 'IMAGE' ? r.SOPInstanceUID : null }));
+}
+function move() {
+  const ids = selectedIds(); if (!ids.length) return alert('Select rows first');
+  if (!val('q-dest')) return alert('Enter the destination AE title');
+  startJob('/api/jobs/move', { target: $('q-target').value, dest: val('q-dest'), level: qrLevel, ids, patientRoot: $('q-proot').checked });
+}
+function retrieve(viaMove) {
+  const ids = selectedIds(); if (!ids.length) return alert('Select rows first');
+  startJob('/api/jobs/get', { target: $('q-target').value, level: qrLevel, ids, viaMove, patientRoot: $('q-proot').checked });
+}
+
+// ── Receive ──────────────────────────────────────────────────────────────
+let openStudy = null;
+async function refreshPacs() {
+  const st = await api('GET', '/api/pacs/status');
+  if (!st.enabled) return;
+  $('r-stats').textContent = `${st.totalReceived} received this session (${fmtBytes(st.totalBytes)}), ${st.stored} instance(s) stored`;
+  const studies = await api('GET', '/api/pacs/studies');
+  $('r-studies').innerHTML = studies.length === 0 ? '<p class="muted">Nothing received yet.</p>' :
+    `<table><tr><th>Last received</th><th>Patient ID</th><th>Name</th><th>Date</th><th>Accession</th><th>Mods</th><th class="num">Series</th><th class="num">Images</th><th class="num">Size</th><th>Description</th></tr>` +
+    studies.map(s => `<tr class="click" onclick="showStudy('${s.study_uid}')"><td>${new Date(s.last_received).toLocaleTimeString()}</td><td>${esc(s.patient_id)}</td><td>${esc(s.patient_name)}</td><td>${esc(s.study_date)}</td><td>${esc(s.accession)}</td><td>${esc(s.modalities.join('/'))}</td><td class="num">${s.series}</td><td class="num">${s.instances}</td><td class="num">${fmtBytes(s.bytes)}</td><td>${esc(s.description)}</td></tr>`).join('') + '</table>';
+}
+async function showStudy(uid) {
+  openStudy = uid;
+  const inst = await api('GET', `/api/pacs/instances?study=${encodeURIComponent(uid)}`);
+  $('r-instances').innerHTML = `<h2 style="font-size:14px;margin-top:16px">Images</h2><div class="thumbs">` + inst.map(i =>
+    `<div class="thumb" onclick="openViewer('${i.sop}', ${Number(i.frames) || 1}, '${esc(i.series).replace(/'/g, "&#39;")}')"><img loading="lazy" src="/api/pacs/preview/${i.sop}?size=256"><div>${esc(i.series)}${Number(i.frames) > 1 ? ` · ${i.frames} frames` : ''}</div><div class="muted">${esc(i.sopClass)}</div></div>`).join('') + '</div>';
+}
+let viewerSop = null;
+function openViewer(sop, frames, label) {
+  viewerSop = sop; $('v-frame').max = frames - 1; $('v-frame').value = Math.floor(frames / 2); $('v-frame').style.display = frames > 1 ? '' : 'none';
+  $('v-label').dataset.label = label; viewFrame(); $('viewer').style.display = 'flex';
+}
+function viewFrame() {
+  const f = $('v-frame').value;
+  $('v-img').src = `/api/pacs/preview/${viewerSop}?size=1400&frame=${f}`;
+  $('v-label').textContent = `${$('v-label').dataset.label} — frame ${Number(f) + 1} of ${Number($('v-frame').max) + 1}`;
+}
+async function clearPacs() { await api('POST', '/api/pacs/clear'); refreshPacs(); }
+
+// ── Library ──────────────────────────────────────────────────────────────
+async function refreshLibrary() {
+  const lib = await api('GET', '/api/library');
+  $('l-entries').innerHTML = lib.entries.map(e => `<div class="card" style="margin:10px 0 0">
+    <strong>${esc(e.id)}</strong> — ${esc(e.title)} ${e.nonCommercial ? '<span class="pill failed">non-commercial license</span>' : ''}
+    <div class="muted">${esc(e.notes)} · TCIA ${esc(e.collection)}</div>
+    <div>Cached: ${e.cachedStudies} study(ies), ${fmtBytes(e.cachedBytes)} ${e.license ? `· <a href="${esc(e.licenseUri)}" target="_blank">${esc(e.license)}</a> · cite <a href="${esc(e.citation)}" target="_blank">${esc(e.citation)}</a>` : ''}</div>
+    <div class="row"><label>Studies to have <input type="number" min="1" value="${Math.max(e.cachedStudies, e.defaultStudies)}" id="lib-n-${e.id}" style="width:90px"></label>
+      ${e.nonCommercial ? `<label class="check"><input type="checkbox" id="lib-acc-${e.id}"> I accept the license</label>` : ''}
+      <button class="btn" onclick="fetchLib('${e.id}')">Fetch</button>
+      ${e.cachedStudies ? `<button class="btn" onclick="sendLib('${esc(e.path).replace(/\\/g, '\\\\')}')">Send all (re-identified)</button>` : ''}
+      <span class="muted uid">${esc(e.path)}</span></div></div>`).join('');
+}
+function fetchLib(id) {
+  startJob('/api/jobs/library-fetch', { id, studies: num('lib-n-' + id), acceptLicense: $('lib-acc-' + id)?.checked ?? false });
+}
+function sendLib(path) { startJob('/api/jobs/send', { paths: [path], target: $('target').value, anonymize: true, parallel: 4 }); }
+
+init().catch(e => document.body.insertAdjacentHTML('afterbegin', `<p class="err" style="padding:20px">${esc(e.message)}</p>`));
+</script>
+</body>
+</html>

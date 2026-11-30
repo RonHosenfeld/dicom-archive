@@ -1,6 +1,6 @@
 """
-Create or update ./.venv from ./requirements.txt. Used by agent/run.sh and
-tools/test-pacs/run.sh; run it from the directory that holds requirements.txt:
+Create or update ./.venv from ./requirements.txt. Used by agent/run.sh; run it
+from the directory that holds requirements.txt:
 
     python3 -I ../tools/ensure_venv.py
 
