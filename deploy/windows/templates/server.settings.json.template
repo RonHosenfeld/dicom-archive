@@ -1,0 +1,47 @@
+// DICOM Archive server - site settings
+//
+// Created once by Install-DicomArchive.ps1. Updates never overwrite this file.
+// Restart the service after editing:   Restart-Service DicomArchiveServer
+// Comments (//) are allowed. Inside strings, write a backslash as \\ (e.g. "D:\\Dicom").
+{
+  // Address and port the web UI / API listen on. Separate several with ';'.
+  "Urls": "http://0.0.0.0:{{HTTP_PORT}}",
+
+  // PostgreSQL. The database must exist; tables are created automatically on start.
+  "ConnectionStrings": {
+    "dicom-archive": "{{CONNECTION_STRING}}"
+  },
+
+  // Shared secret. Every agent's agent.env must use the same AGENT_API_KEY.
+  "AGENT_API_KEY": "{{AGENT_API_KEY}}",
+
+  // Archive storage: a local folder or a UNC share (e.g. "\\\\nas\\dicom").
+  // The service account needs Modify rights on it.
+  "STORAGE_BACKEND": "local",
+  "LOCAL_STORAGE_PATH": "{{STORAGE_PATH}}",
+
+  // Server log folder (daily files, 30 days kept).
+  "LOG_PATH": "{{LOG_PATH}}",
+
+  // Largest single upload accepted from an agent, in bytes (default 10 GiB).
+  "MAX_UPLOAD_BYTES": "10737418240",
+
+  // Routing
+  "ROUTING_MAX_ATTEMPTS": "30",
+  "REMOTE_STABILITY_SECONDS": "120",
+  "PRIOR_RESEND_AFTER_DAYS": "30",
+
+  // HL7 order interface (send priors before the exam is acquired). See INSTALL.md.
+  "HL7_ENABLED": "false",
+  "HL7_LISTEN_PORT": "2575",
+  "HL7_ALLOWED_IPS": "",
+  "HL7_ISSUER_MAP": "",
+  "HL7_DEFAULT_ISSUER": "",
+  "HL7_ACCESSION_FIELDS": "IPC-1,OBR-18,ORC-3,OBR-3",
+  "HL7_PRIOR_LEAD_HOURS": "12",
+  "HL7_TIMEZONE": "",
+
+  // Folders under which existing archives may be registered for bulk import
+  // (comma-separated). Empty disables bulk import.
+  "IMPORT_ALLOWED_ROOTS": ""
+}

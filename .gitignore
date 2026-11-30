@@ -14,3 +14,6 @@ __pycache__/
 .venv/
 .venv-setup.lock
 agent.log
+
+# Release builds
+/dist/
