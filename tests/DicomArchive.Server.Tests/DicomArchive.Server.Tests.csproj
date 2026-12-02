@@ -15,6 +15,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\server-dotnet\DicomArchive.Server\DicomArchive.Server.csproj" />
+    <!-- Cross-checks: messages produced by the test toolkit must be readable by the server -->
+    <ProjectReference Include="..\..\tools\DicomTestKit\DicomTestKit.Core\DicomTestKit.Core.csproj" />
   </ItemGroup>
 
 </Project>

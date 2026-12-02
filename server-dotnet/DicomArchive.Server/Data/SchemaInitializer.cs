@@ -139,6 +139,10 @@ public static class SchemaInitializer
           END IF;
         END $$;
 
+        -- SOP Class UID per instance (IMAGE-level C-FIND, C-GET context negotiation). Null for rows
+        -- indexed before this column existed and for bulk imports.
+        ALTER TABLE instances ADD COLUMN IF NOT EXISTS sop_class_uid TEXT;
+
         -- Non-destructive migration: add routing_mode + remote_agent_ae to ae_destinations
         DO $$
         BEGIN

@@ -282,8 +282,8 @@ public static class IngestEndpoints
         var instanceId = await UpsertReturningIdAsync(db, """
             INSERT INTO instances (series_id, instance_uid, blob_key, size_bytes, sha256,
                                    sending_ae, receiving_ae, received_at, status,
-                                   instance_number, transfer_syntax, rows, columns)
-            VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, NOW(), 'pending', @p7, @p8, @p9, @p10)
+                                   instance_number, transfer_syntax, rows, columns, sop_class_uid)
+            VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, NOW(), 'pending', @p7, @p8, @p9, @p10, @p11)
             ON CONFLICT (instance_uid) DO UPDATE
                 SET status          = 'pending',
                     sha256          = EXCLUDED.sha256,
@@ -291,7 +291,8 @@ public static class IngestEndpoints
                     instance_number = COALESCE(EXCLUDED.instance_number, instances.instance_number),
                     transfer_syntax = COALESCE(EXCLUDED.transfer_syntax, instances.transfer_syntax),
                     rows            = COALESCE(EXCLUDED.rows, instances.rows),
-                    columns         = COALESCE(EXCLUDED.columns, instances.columns)
+                    columns         = COALESCE(EXCLUDED.columns, instances.columns),
+                    sop_class_uid   = COALESCE(EXCLUDED.sop_class_uid, instances.sop_class_uid)
             RETURNING id
             """, seriesId, body.InstanceUid, blobKey,
                  (object?)body.FileSizeBytes ?? DBNull.Value,
@@ -301,7 +302,8 @@ public static class IngestEndpoints
                  (object?)body.InstanceNumber ?? DBNull.Value,
                  (object?)body.TransferSyntax ?? DBNull.Value,
                  (object?)body.Rows ?? DBNull.Value,
-                 (object?)body.Columns ?? DBNull.Value);
+                 (object?)body.Columns ?? DBNull.Value,
+                 (object?)body.SopClassUid ?? DBNull.Value);
 
         // ── Build upload URL ──
         // Return a server-proxied upload URL. The agent PUTs the file here; the server
@@ -781,6 +783,7 @@ public record PrepareRequest
     public string? TransferSyntax { get; init; }
     public int? Rows { get; init; }
     public int? Columns { get; init; }
+    public string? SopClassUid { get; init; }
 }
 
 public record ConfirmRequest

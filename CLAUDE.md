@@ -21,6 +21,7 @@ Modality/PACS ──C-STORE──▶ Ingest Agent (Python, :11112)
 - **agent/** — Python DICOM C-STORE SCP. Receives images, validates pixel data, computes SHA-256, stores to blob backend, indexes in Postgres, registers with server, sends 60s heartbeats, notifies routing engine.
 - **server-dotnet/** — .NET 10 minimal API server (primary). REST API, WADO-RS, web UI, routing engine with background queue processor (30s interval), C-STORE SCU for forwarding.
 - **server/** — Legacy Python FastAPI server (reference only; not deployed).
+- **tools/DicomTestKit/** — .NET test toolkit (dev only, not in the release zip): `dicomtestkit` CLI + `ui` web page to send local files (optionally re-identified), generate realistic synthetic exams (incl. MG with DBT/Hologic-style/projections), run patient-history scenarios (priors, HL7 orders), run a test PACS (Storage + Q/R SCP; used for Aspire's test-pacs-1..3), C-FIND/C-MOVE/C-GET, and cache public TCIA studies. See `tools/README.md`.
 - **aspire/DicomArchive.AppHost/** — .NET Aspire orchestration (Postgres, server, agent).
 - **aspire/DicomArchive.ServiceDefaults/** — Shared Aspire config (OpenTelemetry, health checks, service discovery, Serilog incl. `LOG_PATH` file sink).
 - **deploy/windows/** — Production deployment: `build-release.sh` (run on Mac/Linux) builds a zip; PowerShell `Install-`/`Update-`/`Uninstall-DicomArchive.ps1` install it as Windows Services (server via .NET `AddWindowsService`, agent via WinSW). No Docker in production.
@@ -55,7 +56,8 @@ dotnet run --project server-dotnet/DicomArchive.Server
 
 ### Tests
 ```bash
-dotnet test tests/DicomArchive.Server.Tests   # HL7 parser, order extraction, order rules
+dotnet test tests/DicomArchive.Server.Tests   # HL7 parser, order extraction, order rules, Q/R matching
+dotnet test tests/DicomTestKit.Tests          # test toolkit: generators, re-identification, send/find/move/get round trip
 ```
 
 
@@ -74,6 +76,8 @@ PostgreSQL with idempotent DDL (`CREATE TABLE IF NOT EXISTS`) — no EF Core mig
 - `Services/RouterService.cs` — Rule evaluation, C-STORE SCU sending, OpenTelemetry tracing
 - `Services/StorageService.cs` — Blob retrieval (local/S3/Azure)
 - `Services/QueueProcessorService.cs` — Background routing queue (IServiceScopeFactory for DI scoping)
+- `Services/DicomSender.cs` — C-STORE SCU shared by routing and C-MOVE
+- `Services/QueryRetrieve/` — Q/R SCP (`QR_ENABLED`, `QR_AE_TITLE`, `QR_LISTEN_PORT`): C-FIND over the index, C-MOVE to enabled direct-mode destinations, C-GET
 - `Endpoints/` — Organized by domain: StudyEndpoints, DestinationEndpoints, RuleEndpoints, AgentEndpoints, InternalEndpoints, WadoEndpoints
 - `wwwroot/index.html` — Pre-compiled SPA for management UI
 
@@ -105,7 +109,12 @@ Multiple agents can share one server/database. Each agent has a unique `AE_TITLE
 ## Testing DICOM Ingest
 
 ```bash
-# Send test file with DCMTK
+# Test toolkit (tools/README.md); under Aspire its UI is at http://localhost:8090
+dotnet run --project tools/DicomTestKit/DicomTestKit -- gen --type mg-dbt --scale tiny --to archive
+dotnet run --project tools/DicomTestKit/DicomTestKit -- scenario mammo-history --patient-id SYN0000042
+dotnet run --project tools/DicomTestKit/DicomTestKit -- find --to archive-qr --patient-id SYN0000042
+
+# Or DCMTK
 storescu -aec ARCHIVE_SCP <host> 11112 /path/to/test.dcm
 
 # Verify
