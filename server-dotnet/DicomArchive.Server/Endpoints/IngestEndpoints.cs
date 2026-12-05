@@ -663,6 +663,7 @@ public static class IngestEndpoints
 
         entry.Status = "delivered";
         entry.CompletedAt = DateTime.UtcNow;
+        entry.InstancesDelivered = entry.InstanceCount;
         await db.SaveChangesAsync();
 
         // Instances arrived while the agent was delivering — route the study again

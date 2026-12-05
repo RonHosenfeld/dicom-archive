@@ -151,6 +151,8 @@ public class RoutingLogEntry
     public DateTime? ClaimedAt { get; set; }
     /// <summary>Lower sends first: current exams 100, priors 200.</summary>
     public int Priority { get; set; } = 100;
+    /// <summary>Last claim/success/failure time; cursor for the Topology activity feed.</summary>
+    public DateTime? LastActivityAt { get; set; }
 
     public Instance? Instance { get; set; }
     public RoutingRule? Rule { get; set; }

@@ -170,6 +170,7 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(rl => rl.NextAttemptAt).HasColumnName("next_attempt_at");
             e.Property(rl => rl.ClaimedAt).HasColumnName("claimed_at");
             e.Property(rl => rl.Priority).HasColumnName("priority");
+            e.Property(rl => rl.LastActivityAt).HasColumnName("last_activity_at");
             e.HasOne(rl => rl.Instance).WithMany().HasForeignKey(rl => rl.InstanceId);
             e.HasOne(rl => rl.Rule).WithMany().HasForeignKey(rl => rl.RuleId);
             e.HasOne(rl => rl.Destination).WithMany().HasForeignKey(rl => rl.DestinationId);

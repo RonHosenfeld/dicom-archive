@@ -118,6 +118,7 @@ IngestEndpoints.Map(app);
 WadoEndpoints.Map(app);
 DicomHeaderEndpoints.Map(app);
 MetricsEndpoints.Map(app);
+TopologyEndpoints.Map(app);
 TestPacsEndpoints.Map(app);
 ImportEndpoints.Map(app);
 PriorEndpoints.Map(app);

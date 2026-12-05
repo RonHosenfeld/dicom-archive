@@ -308,7 +308,7 @@ public class RouterService(
         await using (var db = await dbFactory.CreateDbContextAsync(ct))
         {
             claimed = await QueryIdsAsync(db, """
-                UPDATE routing_log SET status = 'sending', claimed_at = NOW()
+                UPDATE routing_log SET status = 'sending', claimed_at = NOW(), last_activity_at = NOW()
                 WHERE id IN (
                     SELECT rl.id FROM routing_log rl
                     JOIN ae_destinations d ON d.id = rl.destination_id AND d.enabled
@@ -386,6 +386,7 @@ public class RouterService(
                 bad.Attempts++;
                 bad.LastError = "Instance no longer exists";
                 bad.ClaimedAt = null;
+                bad.LastActivityAt = DateTime.UtcNow;
             }
             else
             {
@@ -486,6 +487,7 @@ public class RouterService(
                     entry.Status        = "success";
                     entry.LastError     = null;
                     entry.SentAt        = DateTime.UtcNow;
+                    entry.LastActivityAt = entry.SentAt;
                     entry.ClaimedAt     = null;
                     entry.NextAttemptAt = null;
                     logger.LogInformation("  ✓ Sent {InstanceUid} → {DestName}", entry.Instance!.InstanceUid, dest.Name);
@@ -510,6 +512,7 @@ public class RouterService(
         entry.LastError = error;
         entry.ClaimedAt = null;
         entry.SentAt    = null;
+        entry.LastActivityAt = DateTime.UtcNow;
         if (entry.Attempts >= options.MaxAttempts)
         {
             entry.Status        = "dead";

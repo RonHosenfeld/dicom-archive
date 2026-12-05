@@ -677,6 +677,31 @@ Click **Route Log** in the sidebar to see:
 - Number of attempts
 - Error message on failure
 
+### Routing topology (visual view)
+
+Click **Topology** in the sidebar for a diagram of how images flow through the archive. It has three columns: **Sources → Rules → Destinations**.
+
+**Sources:**
+- Each registered agent.
+- **Any agent**, for rules with no receiving AE.
+- **HL7 orders**, for rules that send priors when an order arrives.
+- A red dashed box for any receiving AE that a rule names but no agent has registered with.
+
+**Destinations:** each destination, plus **Q/R clients** (C-GET) when the Q/R SCP is enabled. A dashed purple line from an agent to a destination means that agent delivers it (remote mode).
+
+**Reading the diagram:**
+- The note badge on a box shows how many rules attach to it. Click the badge to open those rules, with their match criteria and notes; you can enable or disable a rule there or edit it. Rule descriptions appear as notes.
+- Hover a box to highlight every path through it.
+- Click a box to open its details, traffic and recent activity, plus actions: **Edit**, **Echo**, and **New rule from/to here**, which pre-fills the agent or destination.
+- Line thickness shows volume over the selected window (15 min, 1 hour or 24 hours). Lines animate while data has moved in the last minute and turn red when mostly failing.
+- Destination boxes show the live queue: queued, sending, retrying and dead counts, plus remote studies waiting for their agent. Agent boxes show online status and staging backlog.
+
+**Activity panel:** tails routing results, remote deliveries, C-MOVE and C-GET. Events for the same study are collapsed into one row. Click an event to highlight its path.
+
+**Live refresh:** the page refreshes every 5 seconds while it is open; turn **Live** off to pause.
+
+C-MOVE and C-GET operations are recorded in the `qr_transfer_log` table, one row per operation.
+
 ### Routing prior studies with the current exam
 
 A rule can also send each patient's **prior studies** when a new study arrives — for

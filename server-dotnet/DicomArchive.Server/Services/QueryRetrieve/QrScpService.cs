@@ -145,6 +145,34 @@ internal sealed class ArchiveQrProvider(INetworkStream stream, Encoding fallback
 
     // ── Retrieve helpers ─────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Records one C-MOVE / C-GET operation in qr_transfer_log (Topology page traffic).
+    /// Best effort: a logging failure never affects the retrieve itself.
+    /// </summary>
+    private async Task LogTransferAsync(string op, string? destAe, int? destinationId, QrLevel level,
+        DicomDataset identifier, IReadOnlyCollection<RetrieveItem> items, int completed, int failed, DateTime startedAt)
+    {
+        try
+        {
+            using var scope = State.Scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ArchiveDbContext>();
+            var studyUid = identifier.GetSingleValueOrDefault(DicomTag.StudyInstanceUID, "");
+            long bytes = items.Sum(i => i.SizeBytes ?? 0);
+            if (items.Count > 0) bytes = bytes * completed / items.Count;   // approximate: share of items delivered
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO qr_transfer_log (op, calling_ae, dest_ae, destination_id, level, study_uid,
+                                             instances_total, completed, failed, bytes, started_at, finished_at)
+                VALUES ({op}, {Association.CallingAE}, {destAe}, {destinationId}, {QrMatch.LevelString(level)},
+                        {(string.IsNullOrEmpty(studyUid) ? null : studyUid)}, {items.Count}, {completed}, {failed},
+                        {bytes}, {startedAt}, {DateTime.UtcNow})
+                """);
+        }
+        catch (Exception ex)
+        {
+            State.Logger.LogWarning(ex, "Could not record {Op} transfer in qr_transfer_log", op);
+        }
+    }
+
     private async Task<(QrLevel Level, List<RetrieveItem>? Items, DicomStatus? Error)> ResolveAsync(DicomDataset identifier)
     {
         var level = QrMatch.ParseLevel(identifier.GetSingleValueOrDefault(DicomTag.QueryRetrieveLevel, ""));
@@ -182,6 +210,7 @@ internal sealed class ArchiveQrProvider(INetworkStream stream, Encoding fallback
         State.Logger.LogInformation("C-MOVE {Level} from {Calling} -> {Dest} ({Host}:{Port}): {Count} instance(s)",
             QrMatch.LevelString(level), Association.CallingAE, dest.AeTitle, dest.Host, dest.Port, items!.Count);
 
+        var startedAt = DateTime.UtcNow;
         int completed = 0, failed = 0, total = items.Count;
         foreach (var batch in items.Chunk(State.Options.MoveBatchSize))
         {
@@ -198,6 +227,7 @@ internal sealed class ArchiveQrProvider(INetworkStream stream, Encoding fallback
             await sendTask;
         }
         State.Logger.LogInformation("C-MOVE -> {Dest} finished: {Completed} completed, {Failed} failed", dest.AeTitle, completed, failed);
+        await LogTransferAsync("move", dest.AeTitle, dest.Id, level, request.Dataset, items, completed, failed, startedAt);
         yield return new DicomCMoveResponse(request, failed > 0 ? DicomStatus.QueryRetrieveSubOpsOneOrMoreFailures : DicomStatus.Success)
         {
             Remaining = 0, Completed = completed, Failures = failed, Warnings = 0,
@@ -259,6 +289,7 @@ internal sealed class ArchiveQrProvider(INetworkStream stream, Encoding fallback
         using var scope = State.Scopes.CreateScope();
         var storage = scope.ServiceProvider.GetRequiredService<StorageService>();
         var blobs = new List<LocalBlobFile>();
+        var startedAt = DateTime.UtcNow;
         int completed = 0, failed = 0, sent = 0;
         try
         {
@@ -285,6 +316,7 @@ internal sealed class ArchiveQrProvider(INetworkStream stream, Encoding fallback
                     Remaining = items.Count - sent, Completed = completed, Failures = failed, Warnings = 0,
                 };
             }
+            await LogTransferAsync("get", Association.CallingAE, null, level, request.Dataset, items, completed, failed, startedAt);
             yield return new DicomCGetResponse(request, failed > 0 ? DicomStatus.QueryRetrieveSubOpsOneOrMoreFailures : DicomStatus.Success)
             {
                 Remaining = 0, Completed = completed, Failures = failed, Warnings = 0,

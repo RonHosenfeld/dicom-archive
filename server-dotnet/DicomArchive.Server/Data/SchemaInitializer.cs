@@ -525,6 +525,41 @@ public static class SchemaInitializer
             ALTER TABLE ae_destinations ADD COLUMN coercion_prefix TEXT;
           END IF;
         END $$;
+
+        -- Topology page: activity cursor for routing rows (updated in place on claim/success/failure)
+        ALTER TABLE routing_log ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ;
+        CREATE INDEX IF NOT EXISTS idx_routing_log_last_activity
+            ON routing_log(last_activity_at DESC) WHERE last_activity_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_routing_log_sent_ok
+            ON routing_log(sent_at) WHERE status = 'success';
+        CREATE INDEX IF NOT EXISTS idx_routing_log_dead_dest
+            ON routing_log(destination_id) WHERE status = 'dead';
+        -- Backfill recent rows so the Topology traffic view has history right after upgrade
+        UPDATE routing_log SET last_activity_at = COALESCE(sent_at, claimed_at, queued_at)
+        WHERE last_activity_at IS NULL AND status <> 'queued'
+          AND queued_at >= NOW() - interval '2 days';
+        CREATE INDEX IF NOT EXISTS idx_remote_routing_log_completed
+            ON remote_routing_log(completed_at) WHERE completed_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_instances_receiving_ae_received
+            ON instances(receiving_ae, received_at);
+
+        -- Topology page: Q/R retrieve traffic (one row per C-MOVE / C-GET operation)
+        CREATE TABLE IF NOT EXISTS qr_transfer_log (
+            id              SERIAL PRIMARY KEY,
+            op              TEXT NOT NULL,          -- 'move' | 'get'
+            calling_ae      TEXT,
+            dest_ae         TEXT,
+            destination_id  INTEGER REFERENCES ae_destinations(id) ON DELETE SET NULL,
+            level           TEXT,
+            study_uid       TEXT,
+            instances_total INTEGER NOT NULL DEFAULT 0,
+            completed       INTEGER NOT NULL DEFAULT 0,
+            failed          INTEGER NOT NULL DEFAULT 0,
+            bytes           BIGINT NOT NULL DEFAULT 0,
+            started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            finished_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_qr_transfer_log_finished ON qr_transfer_log(finished_at DESC);
         """;
 
     public static async Task RunAsync(IServiceProvider services, ILogger logger)

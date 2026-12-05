@@ -68,6 +68,7 @@ PostgreSQL with idempotent DDL (`CREATE TABLE IF NOT EXISTS`) — no EF Core mig
 **Core tables:** patients, exams, series, instances (DICOM hierarchy).
 **Routing tables:** ae_destinations, routing_rules, rule_destinations (join), routing_log.
 **Agent registry:** agents (tracks online/offline status via heartbeats).
+**Traffic tracking:** qr_transfer_log (one row per C-MOVE/C-GET); routing_log.last_activity_at (set on claim/success/failure) drives the Topology page's activity feed and traffic.
 
 ## Key .NET Server Structure (server-dotnet/DicomArchive.Server/)
 
@@ -78,7 +79,8 @@ PostgreSQL with idempotent DDL (`CREATE TABLE IF NOT EXISTS`) — no EF Core mig
 - `Services/QueueProcessorService.cs` — Background routing queue (IServiceScopeFactory for DI scoping)
 - `Services/DicomSender.cs` — C-STORE SCU shared by routing and C-MOVE
 - `Services/QueryRetrieve/` — Q/R SCP (`QR_ENABLED`, `QR_AE_TITLE`, `QR_LISTEN_PORT`): C-FIND over the index, C-MOVE to enabled direct-mode destinations, C-GET
-- `Endpoints/` — Organized by domain: StudyEndpoints, DestinationEndpoints, RuleEndpoints, AgentEndpoints, InternalEndpoints, WadoEndpoints
+- `Endpoints/` — Organized by domain: StudyEndpoints, DestinationEndpoints, RuleEndpoints, AgentEndpoints, InternalEndpoints, WadoEndpoints, TopologyEndpoints (`/api/topology`, `/live`, `/traffic`, `/activity` for the Topology page)
+- `Services/TopologyBuilder.cs` — Pure Agents → Rules → Destinations graph builder (unit-tested)
 - `wwwroot/index.html` — Pre-compiled SPA for management UI
 
 ## Key Dependencies
