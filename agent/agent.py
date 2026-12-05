@@ -166,12 +166,21 @@ def _heartbeat_loop(interval: int = 60):
             if backlog:
                 logger.warning("Staging backlog: %d instance(s) not yet stored on server "
                                "(oldest %ds)", backlog, oldest_age)
-            result = _server_post("/ingest/heartbeat", {
+            payload = {
                 "ae_title":               AE_TITLE,
                 "instances_delta":        delta,
                 "staging_backlog":        backlog,
                 "staging_oldest_seconds": oldest_age,
-            }, label="heartbeat")
+            }
+            try:
+                # Staging is the agent's safety queue: the server alerts when its disk runs low.
+                import shutil
+                usage = shutil.disk_usage(STAGING_DIR)
+                payload["staging_free_bytes"] = usage.free
+                payload["staging_total_bytes"] = usage.total
+            except OSError:
+                pass
+            result = _server_post("/ingest/heartbeat", payload, label="heartbeat")
             if result is None:
                 register_with_server()
             elif result.get("ok"):

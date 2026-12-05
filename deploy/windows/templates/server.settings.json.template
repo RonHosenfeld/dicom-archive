@@ -51,5 +51,15 @@
 
   // Folders under which existing archives may be registered for bulk import
   // (comma-separated). Empty disables bulk import.
-  "IMPORT_ALLOWED_ROOTS": ""
+  "IMPORT_ALLOWED_ROOTS": "",
+
+  // Per-agent storage (Storage page). Additional NAS / folder locations may only be
+  // created under these folders (comma-separated); empty = only the default location
+  // above and Azure containers. Azure locations name a setting holding their connection
+  // string, e.g. "ARCHIVE_AZURE": "DefaultEndpointsProtocol=https;AccountName=...".
+  "STORAGE_ALLOWED_ROOTS": "",
+
+  // Cache agents: purge pass every N minutes. "false" stops all automatic purging.
+  "RETENTION_ENABLED": "true",
+  "RETENTION_INTERVAL_MINUTES": "60"
 }

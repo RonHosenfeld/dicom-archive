@@ -560,6 +560,131 @@ public static class SchemaInitializer
             finished_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         CREATE INDEX IF NOT EXISTS idx_qr_transfer_log_finished ON qr_transfer_log(finished_at DESC);
+
+        -- ── Per-location storage (NAS roots / Azure containers) ──
+        CREATE TABLE IF NOT EXISTS storage_locations (
+            id                  SERIAL PRIMARY KEY,
+            name                TEXT NOT NULL UNIQUE,
+            kind                TEXT NOT NULL DEFAULT 'local',      -- local | azure
+            root_path           TEXT,                               -- local / UNC
+            azure_container     TEXT,
+            connection_key      TEXT,                               -- name of the server setting with the connection string
+            role                TEXT NOT NULL DEFAULT 'archive',    -- archive | cache | relay
+            status              TEXT NOT NULL DEFAULT 'active',     -- active | read_only | retired
+            capacity_bytes      BIGINT,
+            high_watermark_pct  INTEGER NOT NULL DEFAULT 90,
+            low_watermark_pct   INTEGER NOT NULL DEFAULT 80,
+            is_default          BOOLEAN NOT NULL DEFAULT FALSE,
+            config_managed      BOOLEAN NOT NULL DEFAULT FALSE,
+            description         TEXT,
+            created_at          TIMESTAMPTZ DEFAULT NOW(),
+            updated_at          TIMESTAMPTZ
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_storage_locations_default
+            ON storage_locations((TRUE)) WHERE is_default;
+        ALTER TABLE instances ADD COLUMN IF NOT EXISTS storage_location_id INTEGER REFERENCES storage_locations(id);
+        CREATE INDEX IF NOT EXISTS idx_instances_storage_location
+            ON instances(storage_location_id, received_at);
+        -- Keeps the startup backfill of pre-existing rows cheap once it has run.
+        CREATE INDEX IF NOT EXISTS idx_instances_unassigned_location
+            ON instances(id) WHERE storage_location_id IS NULL AND blob_key NOT LIKE 'volume://%';
+        -- A re-send that moves an already-stored instance: the old copy, deleted on confirm.
+        ALTER TABLE instances ADD COLUMN IF NOT EXISTS prev_storage_location_id INTEGER;
+        ALTER TABLE instances ADD COLUMN IF NOT EXISTS prev_blob_key TEXT;
+        -- Cache retention: status 'purged' keeps the index row after the file is removed.
+        ALTER TABLE instances ADD COLUMN IF NOT EXISTS purged_at TIMESTAMPTZ;
+        CREATE INDEX IF NOT EXISTS idx_instances_cache_scan
+            ON instances(storage_location_id, receiving_ae) WHERE status = 'stored';
+
+        -- ── Agent storage policy ──
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS archive_mode TEXT NOT NULL DEFAULT 'permanent';   -- permanent | cache
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS storage_location_id INTEGER REFERENCES storage_locations(id);
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS retention_days INTEGER;
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS purge_requires_delivery BOOLEAN NOT NULL DEFAULT TRUE;
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS cloud_relay_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS relay_location_id INTEGER REFERENCES storage_locations(id);
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS policy_updated_at TIMESTAMPTZ;
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS staging_free_bytes BIGINT;
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS staging_total_bytes BIGINT;
+
+        -- ── Legal hold: never purged, never deleted by a migration ──
+        ALTER TABLE exams ADD COLUMN IF NOT EXISTS legal_hold BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE exams ADD COLUMN IF NOT EXISTS legal_hold_reason TEXT;
+        ALTER TABLE exams ADD COLUMN IF NOT EXISTS legal_hold_at TIMESTAMPTZ;
+
+        -- ── Storage audit trail: policy changes, migrations, purges, legal holds ──
+        CREATE TABLE IF NOT EXISTS storage_events (
+            id            BIGSERIAL PRIMARY KEY,
+            at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            event         TEXT NOT NULL,
+            actor         TEXT,
+            agent_ae      TEXT,
+            location_id   INTEGER,
+            migration_id  INTEGER,
+            study_uid     TEXT,
+            instances     INTEGER,
+            bytes         BIGINT,
+            detail        TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_storage_events_at ON storage_events(at DESC);
+
+        -- ── Storage migrations: copy + verify + repoint, then delete the source after a grace period ──
+        CREATE TABLE IF NOT EXISTS storage_migrations (
+            id                          SERIAL PRIMARY KEY,
+            source_location_id          INTEGER NOT NULL REFERENCES storage_locations(id),
+            target_location_id          INTEGER NOT NULL REFERENCES storage_locations(id),
+            agent_ae                    TEXT,             -- NULL = every instance in the source location
+            delete_source               BOOLEAN NOT NULL DEFAULT TRUE,
+            source_delete_grace_minutes INTEGER NOT NULL DEFAULT 60,
+            concurrency                 INTEGER NOT NULL DEFAULT 4,
+            status                      TEXT NOT NULL DEFAULT 'queued',  -- queued|running|paused|completed|failed|cancelled
+            total_instances             BIGINT,
+            total_bytes                 BIGINT,
+            copied_instances            BIGINT NOT NULL DEFAULT 0,
+            copied_bytes                BIGINT NOT NULL DEFAULT 0,
+            failed_instances            BIGINT NOT NULL DEFAULT 0,
+            source_deleted              BIGINT NOT NULL DEFAULT 0,
+            cursor_instance_id          INTEGER NOT NULL DEFAULT 0,
+            sweep_done                  BOOLEAN NOT NULL DEFAULT FALSE,
+            last_error                  TEXT,
+            actor                       TEXT,
+            created_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            started_at                  TIMESTAMPTZ,
+            finished_at                 TIMESTAMPTZ,
+            updated_at                  TIMESTAMPTZ
+        );
+        -- Per-instance outcomes that need follow-up: source copies awaiting deletion, failures.
+        CREATE TABLE IF NOT EXISTS storage_migration_items (
+            id              BIGSERIAL PRIMARY KEY,
+            migration_id    INTEGER NOT NULL REFERENCES storage_migrations(id) ON DELETE CASCADE,
+            instance_id     INTEGER NOT NULL,
+            source_blob_key TEXT NOT NULL,
+            status          TEXT NOT NULL,   -- source_pending | source_deleted | source_kept | failed
+            error           TEXT,
+            moved_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            deleted_at      TIMESTAMPTZ
+        );
+        CREATE INDEX IF NOT EXISTS idx_storage_migration_items_pending
+            ON storage_migration_items(moved_at) WHERE status = 'source_pending';
+        CREATE INDEX IF NOT EXISTS idx_storage_migration_items_migration
+            ON storage_migration_items(migration_id, status);
+
+        -- ── Cloud relay: remote routes staged in an Azure container for the remote agent ──
+        ALTER TABLE remote_routing_log ADD COLUMN IF NOT EXISTS relay_location_id INTEGER;
+        ALTER TABLE remote_routing_log ADD COLUMN IF NOT EXISTS relay_staged_at TIMESTAMPTZ;
+        ALTER TABLE remote_routing_log ADD COLUMN IF NOT EXISTS relay_attempted_at TIMESTAMPTZ;
+        ALTER TABLE remote_routing_log ADD COLUMN IF NOT EXISTS relay_error TEXT;
+        CREATE TABLE IF NOT EXISTS relay_items (
+            id              BIGSERIAL PRIMARY KEY,
+            route_id        INTEGER NOT NULL,
+            location_id     INTEGER NOT NULL,
+            instance_uid    TEXT NOT NULL,
+            blob_key        TEXT NOT NULL,
+            sha256          TEXT NOT NULL,
+            size_bytes      BIGINT NOT NULL,
+            created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (route_id, instance_uid)
+        );
         """;
 
     public static async Task RunAsync(IServiceProvider services, ILogger logger)
@@ -568,6 +693,7 @@ public static class SchemaInitializer
         {
             var db = services.GetRequiredService<ArchiveDbContext>();
             await db.Database.ExecuteSqlRawAsync(Ddl);
+            await DicomArchive.Server.Services.StorageLocationRegistry.SeedAsync(db, logger);
             logger.LogInformation("Schema initializer: all tables verified/created");
         }
         catch (Exception ex)

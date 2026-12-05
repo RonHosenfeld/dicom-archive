@@ -63,7 +63,9 @@ public static class StudyEndpoints
                 e.Patient.PatientId, e.Patient.Name, e.Patient.BirthDate,
                 e.SeriesList.Count,
                 e.SeriesList.Sum(s => s.Instances.Count),
-                e.Modalities, e.Patient.Issuer, e.Patient.IdMissing
+                e.Modalities, e.Patient.Issuer, e.Patient.IdMissing,
+                e.SeriesList.Sum(s => s.Instances.Count(i => i.Status == "purged")),
+                e.LegalHold
             ))
             .ToListAsync();
 
@@ -79,9 +81,35 @@ public static class StudyEndpoints
                 e.Id, e.StudyUid, e.StudyDate, e.StudyTime, e.Accession,
                 e.Description, e.Modality, e.ReferringPhysician,
                 Patient = new { e.Patient.PatientId, e.Patient.Name, e.Patient.BirthDate, e.Patient.Sex },
+                e.LegalHold, e.LegalHoldReason, e.LegalHoldAt,
             })
             .FirstOrDefaultAsync();
-        return exam is null ? Results.NotFound() : Results.Ok(exam);
+        if (exam is null) return Results.NotFound();
+
+        // Where the study's files are: one row per (location, receiving agent, status).
+        var storage = await db.Instances.AsNoTracking()
+            .Where(i => i.Series.Exam.StudyUid == studyUid)
+            .GroupBy(i => new { i.StorageLocationId, i.ReceivingAe, i.Status, Volume = i.BlobKey.StartsWith(StorageVolumeRegistry.Scheme) })
+            .Select(g => new { g.Key.StorageLocationId, g.Key.ReceivingAe, g.Key.Status, g.Key.Volume,
+                               Instances = g.Count(), Bytes = g.Sum(i => i.SizeBytes ?? 0), PurgedAt = g.Max(i => i.PurgedAt) })
+            .ToListAsync();
+        var names = await db.StorageLocations.AsNoTracking().ToDictionaryAsync(l => l.Id, l => new { l.Name, l.Role, l.IsDefault });
+        var defaultLoc = names.FirstOrDefault(n => n.Value.IsDefault);
+        return Results.Ok(new
+        {
+            exam.Id, exam.StudyUid, exam.StudyDate, exam.StudyTime, exam.Accession, exam.Description, exam.Modality,
+            exam.ReferringPhysician, exam.Patient, exam.LegalHold, exam.LegalHoldReason, exam.LegalHoldAt,
+            Storage = storage.Select(s =>
+            {
+                var id = s.StorageLocationId ?? (s.Volume ? null : defaultLoc.Key);
+                var n = id is int i && names.TryGetValue(i, out var v) ? v : null;
+                return new
+                {
+                    LocationId = id, Location = s.Volume ? "import volume" : n?.Name, Role = s.Volume ? "import" : n?.Role,
+                    s.ReceivingAe, s.Status, s.Instances, s.Bytes, s.PurgedAt,
+                };
+            }),
+        });
     }
 
     static async Task<IResult> GetStudySeries(ArchiveDbContext db, string studyUid)
@@ -93,7 +121,8 @@ public static class StudyEndpoints
             .Select(s => new {
                 s.Id, s.SeriesUid, s.SeriesNumber, s.SeriesDate,
                 s.BodyPart, s.Description, s.Laterality, s.ViewPosition,
-                InstanceCount = s.Instances.Count
+                InstanceCount = s.Instances.Count,
+                PurgedCount = s.Instances.Count(i => i.Status == "purged"),
             })
             .ToListAsync();
         return Results.Ok(series);
@@ -126,7 +155,8 @@ public static class StudyEndpoints
     {
         var inst = await db.Instances.AsNoTracking().FirstOrDefaultAsync(i => i.InstanceUid == instanceUid, ct);
         if (inst is null) return Results.NotFound();
-        return await DicomBlobResults.FileAsync(storage, logger, inst.BlobKey, $"{instanceUid}.dcm", ct);
+        if (DicomBlobResults.Unavailable(inst) is { } gone) return gone;
+        return await DicomBlobResults.FileAsync(storage, logger, inst.Blob(), $"{instanceUid}.dcm", ct);
     }
 
     /// <summary>
@@ -215,7 +245,7 @@ public static class StudyEndpoints
                 if (anonymize)
                 {
                     // Header-only edit: pixel data is read on demand from the blob while writing.
-                    using var blob = await storage.GetLocalFileAsync(instance.BlobKey);
+                    using var blob = await storage.GetLocalFileAsync(instance.Blob());
                     var dcmFile = await DicomFile.OpenAsync(blob.Path, FellowOakDicom.FileReadOption.ReadLargeOnDemand);
                     AnonymizationService.Anonymize(dcmFile.Dataset);
                     var anonPath = Path.Combine(Path.GetTempPath(), $"dcm_anon_{Guid.NewGuid():N}.dcm");
@@ -233,7 +263,7 @@ public static class StudyEndpoints
                 else
                 {
                     // Stream straight from storage, adding the Part 10 preamble to legacy blobs.
-                    var (raw, length) = await storage.OpenReadAsync(instance.BlobKey, httpContext.RequestAborted);
+                    var (raw, length) = await storage.OpenReadAsync(instance.Blob(), httpContext.RequestAborted);
                     var (stream, _) = await DicomPart10.NormaliseAsync(raw, length, httpContext.RequestAborted);
                     await using (stream)
                         await stream.CopyToAsync(entryStream, httpContext.RequestAborted);

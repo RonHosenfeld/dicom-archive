@@ -1,46 +1,53 @@
+using DicomArchive.Server.Data;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 namespace DicomArchive.Server.Services;
 
 /// <summary>
-/// Verifies the archive can actually write to its storage backend. For the local
-/// backend (filesystem / NAS mount) a probe file is created and deleted, so a
-/// read-only mount, a full disk or wrong ownership on a bind mount turns
-/// /healthz unhealthy instead of surfacing later as failed uploads.
+/// Verifies the archive can actually write to every active storage location (a probe file
+/// or blob is created and deleted), so a read-only mount, a full disk, wrong ownership on a
+/// bind mount or a bad Azure credential turns /healthz unhealthy instead of surfacing later
+/// as failed uploads.
 /// </summary>
-public sealed class StorageHealthCheck(IConfiguration config, ILogger<StorageHealthCheck> logger) : IHealthCheck
+public sealed class StorageHealthCheck(StorageLocationRegistry locations, ILogger<StorageHealthCheck> logger) : IHealthCheck
 {
-    // Health checks are created per probe; remember the last outcome so the log
-    // records each transition once instead of every 15 s probe.
-    private static int _lastState; // 0 = unknown, 1 = healthy, 2 = unhealthy
+    // Health checks are created per probe; remember each location's last outcome so the
+    // log records each transition once instead of every 15 s probe.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> LastState = new();
 
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken ct = default)
     {
-        var backend = (config["STORAGE_BACKEND"] ?? "local").ToLowerInvariant();
-        if (backend != "local")
-            return HealthCheckResult.Healthy($"{backend} backend (write probe not performed)");
+        locations.Reload();
+        var failures = new List<string>();
+        var ok = new List<string>();
 
-        var basePath = Path.GetFullPath(config["LOCAL_STORAGE_PATH"] ?? "./received");
-        var probe = Path.Combine(basePath, $".healthcheck-{Environment.MachineName}-{Guid.NewGuid():N}");
-        try
+        foreach (var entry in locations.All.Where(e => e.Location.Status == StorageLocationStatus.Active))
         {
-            Directory.CreateDirectory(basePath);
-            await File.WriteAllTextAsync(probe, "ok", ct);
-            File.Delete(probe);
-            if (Interlocked.Exchange(ref _lastState, 1) == 2)
-                logger.LogInformation("Archive storage is writable again: {Path}", basePath);
-            return HealthCheckResult.Healthy($"local storage writable: {basePath}");
+            var loc = entry.Location;
+            var probe = await entry.Store.ProbeAsync(ct);
+            var where = loc.Kind == StorageLocationKind.Azure ? $"azure:{loc.AzureContainer}" : loc.RootPath;
+            var previous = LastState.TryGetValue(loc.Id, out var p) ? p : (bool?)null;
+            LastState[loc.Id] = probe.Writable;
+
+            if (probe.Writable)
+            {
+                ok.Add($"{loc.Name} ({where})");
+                if (previous == false)
+                    logger.LogInformation("Storage location '{Name}' is writable again: {Where}", loc.Name, where);
+            }
+            else
+            {
+                failures.Add($"{loc.Name} ({where}): {probe.Error}");
+                if (previous != false)
+                    logger.LogCritical(
+                        "Storage location '{Name}' is NOT writable: {Where} ({Error}). Uploads targeting it will be " +
+                        "rejected and stay staged on the agents. Check the mount / share permissions for the server's " +
+                        "account, or the Azure connection setting.", loc.Name, where, probe.Error);
+            }
         }
-        catch (Exception ex)
-        {
-            if (Interlocked.Exchange(ref _lastState, 2) != 2)
-                logger.LogCritical(
-                    "Archive storage is NOT writable: {Path} ({Error}). Uploads will be rejected and /healthz is " +
-                    "unhealthy. Check the mount and that it is writable by the server's uid (default 1654).",
-                    basePath, ex.Message);
-            return HealthCheckResult.Unhealthy(
-                $"local storage not writable: {basePath} ({ex.GetType().Name}: {ex.Message}). " +
-                "Check the mount and that it is owned by the server's user (default uid 1654).", ex);
-        }
+
+        return failures.Count == 0
+            ? HealthCheckResult.Healthy($"storage writable: {string.Join(", ", ok)}")
+            : HealthCheckResult.Unhealthy($"storage not writable: {string.Join("; ", failures)}");
     }
 }

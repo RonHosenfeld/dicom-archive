@@ -246,7 +246,7 @@ internal sealed class ArchiveQrProvider(INetworkStream stream, Encoding fallback
             {
                 try
                 {
-                    var blob = await storage.GetLocalFileAsync(item.BlobKey);
+                    var blob = await storage.GetLocalFileAsync(item.Blob);
                     blobs.Add(blob);
                     var file = await DicomFile.OpenAsync(blob.Path, FileReadOption.ReadLargeOnDemand);
                     if (!string.IsNullOrEmpty(dest.CoercionAction) && !string.IsNullOrEmpty(dest.CoercionPrefix))
@@ -299,7 +299,7 @@ internal sealed class ArchiveQrProvider(INetworkStream stream, Encoding fallback
                 bool ok;
                 try
                 {
-                    var blob = await storage.GetLocalFileAsync(item.BlobKey);
+                    var blob = await storage.GetLocalFileAsync(item.Blob);
                     blobs.Add(blob);
                     var file = await DicomFile.OpenAsync(blob.Path, FileReadOption.ReadLargeOnDemand);
                     await SendRequestAsync(new DicomCStoreRequest(file));

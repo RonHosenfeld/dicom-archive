@@ -14,21 +14,21 @@ public static class DicomBlobResults
     /// Legacy / remote blob → streamed, with the Part 10 preamble added if missing.
     /// </summary>
     public static async Task<IResult> FileAsync(
-        StorageService storage, ILogger logger, string blobKey, string fileName, CancellationToken ct)
+        StorageService storage, ILogger logger, BlobRef blob, string fileName, CancellationToken ct)
     {
         try
         {
-            var local = storage.TryGetLocalPath(blobKey);
+            var local = storage.TryGetLocalPath(blob);
             if (local is not null && await DicomPart10.FileHasPrefixAsync(local, ct))
                 return Results.File(local, "application/dicom", fileName, enableRangeProcessing: true);
 
-            var (raw, length) = await storage.OpenReadAsync(blobKey, ct);
+            var (raw, length) = await storage.OpenReadAsync(blob, ct);
             var (stream, _) = await DicomPart10.NormaliseAsync(raw, length, ct);
             return Results.Stream(stream, "application/dicom", fileName);
         }
         catch (FileNotFoundException ex)
         {
-            return BlobMissing(logger, blobKey, ex);
+            return BlobMissing(logger, blob, ex);
         }
     }
 
@@ -37,18 +37,18 @@ public static class DicomBlobResults
     /// known Content-Length when the blob size is known.
     /// </summary>
     public static async Task<IResult> MultipartAsync(
-        HttpContext ctx, StorageService storage, ILogger logger, string blobKey, CancellationToken ct)
+        HttpContext ctx, StorageService storage, ILogger logger, BlobRef blob, CancellationToken ct)
     {
         Stream stream;
         long? length;
         try
         {
-            var (raw, rawLength) = await storage.OpenReadAsync(blobKey, ct);
+            var (raw, rawLength) = await storage.OpenReadAsync(blob, ct);
             (stream, length) = await DicomPart10.NormaliseAsync(raw, rawLength, ct);
         }
         catch (FileNotFoundException ex)
         {
-            return BlobMissing(logger, blobKey, ex);
+            return BlobMissing(logger, blob, ex);
         }
 
         const string boundary = "DICOMwebBoundary";
@@ -70,11 +70,24 @@ public static class DicomBlobResults
         }, $"multipart/related; type=\"application/dicom\"; boundary={boundary}");
     }
 
-    private static IResult BlobMissing(ILogger logger, string blobKey, Exception ex)
+    /// <summary>
+    /// 410 Gone for an instance a cache agent's retention removed (the index row is kept),
+    /// or null when the instance is available.
+    /// </summary>
+    public static IResult? Unavailable(DicomArchive.Server.Data.Instance inst) => inst.Status switch
+    {
+        "purged" or "purging" => Results.Problem(
+            $"This instance was purged from cache storage{(inst.PurgedAt is { } at ? $" on {at:yyyy-MM-dd}" : "")}; " +
+            "retrieve it from the permanent archive it was routed to.", statusCode: StatusCodes.Status410Gone),
+        "stored" => null,
+        _ => Results.NotFound(new { error = $"Instance is {inst.Status} (not yet stored)" }),
+    };
+
+    private static IResult BlobMissing(ILogger logger, BlobRef blob, Exception ex)
     {
         // Metadata says the instance exists but the bytes are gone: an integrity problem
         // worth an operator's attention, not a routine 404.
-        logger.LogError("Indexed blob is missing from storage: {BlobKey} ({Error})", blobKey, ex.Message);
-        return Results.Problem($"Stored file for this instance is missing ({blobKey})", statusCode: 404);
+        logger.LogError("Indexed blob is missing from storage: {Blob} ({Error})", blob, ex.Message);
+        return Results.Problem($"Stored file for this instance is missing ({blob.Key})", statusCode: 404);
     }
 }

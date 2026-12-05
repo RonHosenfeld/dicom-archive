@@ -322,6 +322,16 @@
     .bar-fill.amber  { background: var(--amber); }
     .bar-value { width: 90px; font-size: 11px; color: var(--text); font-variant-numeric: tabular-nums; }
     .metrics-section { margin-bottom: 28px; }
+    .usage-bar { position: relative; height: 8px; border-radius: 4px; background: var(--surface2); border: 1px solid var(--border); min-width: 120px; overflow: hidden; }
+    .usage-bar > span { position: absolute; inset: 0 auto 0 0; border-radius: 4px; background: var(--green); }
+    .usage-bar.warn > span { background: var(--amber); }
+    .usage-bar.crit > span { background: var(--red); }
+    .usage-bar > i { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--muted); opacity: .7; }
+    .alert-row { border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; font-size: 13px; display: flex; gap: 8px; align-items: flex-start; }
+    .alert-row.critical { background: color-mix(in srgb, var(--red) 10%, transparent); border: 1px solid color-mix(in srgb, var(--red) 35%, transparent); }
+    .alert-row.warning  { background: color-mix(in srgb, var(--amber) 10%, transparent); border: 1px solid color-mix(in srgb, var(--amber) 35%, transparent); }
+    .alert-row.info     { background: color-mix(in srgb, var(--accent) 8%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); }
+    .form-section-label { font-size: 12px; font-weight: 600; text-transform: uppercase; color: var(--muted); letter-spacing: .5px; }
     .metrics-section-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
 
     /* DICOM Viewer */
@@ -351,6 +361,7 @@
 <body>
 <!-- Icon sprite: soft rounded line icons (paths adapted from Lucide, ISC license, https://lucide.dev) -->
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+  <symbol id="i-storage" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
   <symbol id="i-archive" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1.5"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></symbol>
   <symbol id="i-dashboard" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1.5"/><rect width="7" height="5" x="14" y="3" rx="1.5"/><rect width="7" height="9" x="14" y="12" rx="1.5"/><rect width="7" height="5" x="3" y="16" rx="1.5"/></symbol>
   <symbol id="i-studies" viewBox="0 0 24 24"><path d="M18 22H4a2 2 0 0 1-2-2V6"/><path d="m22 13-1.3-1.3a2.4 2.4 0 0 0-3.4 0L11 18"/><circle cx="12" cy="8" r="2"/><rect width="16" height="16" x="6" y="2" rx="2"/></symbol>
@@ -392,6 +403,7 @@
     <div class="nav-item" data-page="rules"><span class="icon"><svg class="ico"><use href="#i-route"/></svg></span> Rules</div>
     <div class="nav-item" data-page="routelog"><span class="icon"><svg class="ico"><use href="#i-history"/></svg></span> Route Log</div>
     <div class="nav-section" style="margin-top:8px">System</div>
+    <div class="nav-item" data-page="storage"><span class="icon"><svg class="ico"><use href="#i-storage"/></svg></span> Storage</div>
     <div class="nav-item" data-page="metrics"><span class="icon"><svg class="ico"><use href="#i-chart"/></svg></span> Metrics</div>
     <div class="nav-item" data-page="testpacs"><span class="icon"><svg class="ico"><use href="#i-flask"/></svg></span> Test PACS</div>
     <div class="sidebar-footer">
@@ -488,7 +500,7 @@
       <div id="agentWarnings"></div>
       <div class="table-wrap no-hover" id="agentsTableWrap">
         <table>
-          <thead><tr><th>Status</th><th>AE Title</th><th>Host</th><th>Port</th><th>Storage</th><th>Images Received</th><th>First Seen</th><th>Last Seen</th><th>Rules</th><th></th></tr></thead>
+          <thead><tr><th>Status</th><th>AE Title</th><th>Host</th><th>Port</th><th>Archive</th><th>Images Received</th><th>First Seen</th><th>Last Seen</th><th>Rules</th><th></th></tr></thead>
           <tbody id="agentsTable"></tbody>
         </table>
       </div>
@@ -594,6 +606,60 @@
       </div>
     </div>
 
+    <!-- ── Storage ── -->
+    <div id="page-storage" class="hidden">
+      <div class="page-header">
+        <div class="page-title">Storage</div>
+        <div class="flex gap-2 items-center">
+          <button class="btn btn-secondary" onclick="openLocationModal()"><svg class="ico"><use href="#i-plus"/></svg>Add location</button>
+          <button class="btn btn-secondary" onclick="openMigrationModal()"><svg class="ico"><use href="#i-copy"/></svg>New migration</button>
+          <button class="btn btn-secondary" onclick="loadStorage()"><svg class="ico"><use href="#i-refresh"/></svg>Refresh</button>
+        </div>
+      </div>
+      <div id="storageAlerts"></div>
+      <div class="metrics-section">
+        <div class="metrics-section-title">Locations</div>
+        <div class="table-wrap no-hover"><table>
+          <thead><tr><th>Name</th><th>Type</th><th>Role</th><th>Status</th><th>Stored</th><th>Usage</th><th>Growth</th><th>Agents</th><th></th></tr></thead>
+          <tbody id="storageLocations"></tbody>
+        </table></div>
+      </div>
+      <div class="metrics-section">
+        <div class="metrics-section-title">Agents</div>
+        <div class="table-wrap no-hover"><table>
+          <thead><tr><th>Agent</th><th>Archive mode</th><th>Location</th><th>Stored</th><th>Oldest / newest</th><th>Purged</th><th>Retention</th><th>Staging disk</th><th></th></tr></thead>
+          <tbody id="storageAgents"></tbody>
+        </table></div>
+      </div>
+      <div class="metrics-section">
+        <div class="metrics-section-title flex items-center gap-2" style="justify-content:space-between">
+          <span>Cache retention</span>
+          <span class="flex gap-2">
+            <button class="btn btn-sm btn-secondary" onclick="openRetentionPreview()"><svg class="ico"><use href="#i-eye"/></svg>Preview</button>
+            <button class="btn btn-sm btn-amber" onclick="runRetentionNow()">Run now</button>
+          </span>
+        </div>
+        <div id="storageRetention" class="text-muted" style="font-size:13px"></div>
+      </div>
+      <div class="metrics-section">
+        <div class="metrics-section-title">Migrations</div>
+        <div class="table-wrap no-hover"><table>
+          <thead><tr><th>#</th><th>From → to</th><th>Scope</th><th>Status</th><th>Progress</th><th>Source copies</th><th>Started</th><th></th></tr></thead>
+          <tbody id="storageMigrations"></tbody>
+        </table></div>
+      </div>
+      <div class="metrics-section">
+        <div class="metrics-section-title flex items-center gap-2" style="justify-content:space-between">
+          <span>Audit trail</span>
+          <a class="btn btn-sm btn-secondary" href="/api/storage/events?format=csv&limit=10000" download="storage-events.csv" style="text-decoration:none"><svg class="ico"><use href="#i-download"/></svg>CSV</a>
+        </div>
+        <div class="table-wrap no-hover"><table>
+          <thead><tr><th>When</th><th>Event</th><th>Who</th><th>Agent</th><th>Study</th><th>Instances</th><th>Size</th><th>Detail</th></tr></thead>
+          <tbody id="storageEvents"></tbody>
+        </table></div>
+      </div>
+    </div>
+
     <!-- ── Test PACS ── -->
     <div id="page-testpacs" class="hidden">
       <div class="page-header">
@@ -666,9 +732,164 @@
         <div class="form-hint">Max parallel instance downloads per study. Leave empty to use agent default.</div>
       </div>
     </div>
+    <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
+      <label class="form-section-label">Storage</label>
+      <div class="form-row" style="margin-top:6px">
+        <div class="form-group">
+          <label>Archive mode</label>
+          <select id="agentArchiveMode" onchange="agentPolicyModeChanged()">
+            <option value="permanent">Permanent archive</option>
+            <option value="cache">Cache (purged by retention)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Storage location</label>
+          <select id="agentStorageLocation"></select>
+        </div>
+      </div>
+      <div id="agentCacheFields">
+        <div class="form-row">
+          <div class="form-group">
+            <label>Keep exams for (days)</label>
+            <input type="number" id="agentRetentionDays" min="0" max="36500" placeholder="capacity only">
+            <div class="form-hint">Empty = purge only when the cache passes its high watermark.</div>
+          </div>
+          <div class="form-group">
+            <label>&nbsp;</label>
+            <div class="form-check" style="margin-top:8px">
+              <input type="checkbox" id="agentPurgeRequiresDelivery">
+              <span style="font-size:13px">Only purge after delivery to a destination</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="form-check" style="margin-top:4px">
+        <input type="checkbox" id="agentCloudRelay" onchange="agentPolicyModeChanged()">
+        <span style="font-size:13px">Route through Azure (remote routes download from a relay container)</span>
+      </div>
+      <div class="form-group" id="agentRelayField" style="margin-top:8px">
+        <label>Relay location</label>
+        <select id="agentRelayLocation"></select>
+      </div>
+      <div class="form-hint" id="agentPolicyHint"></div>
+    </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
       <button class="btn btn-primary" onclick="saveAgent()">Save</button>
+    </div>
+  </div>
+
+  <!-- Storage Location Modal -->
+  <div class="modal hidden" id="locationModal">
+    <div class="modal-title" id="locationModalTitle">Add storage location</div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>Name *</label>
+        <input type="text" id="locName" placeholder="nas-main">
+      </div>
+      <div class="form-group">
+        <label>Type</label>
+        <select id="locKind" onchange="locationKindChanged()">
+          <option value="local">NAS / folder</option>
+          <option value="azure">Azure container</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-group" id="locPathField">
+      <label>Folder or share *</label>
+      <input type="text" id="locRootPath" placeholder="\\nas01\dicom or D:\Dicom">
+      <div class="form-hint">Must be inside STORAGE_ALLOWED_ROOTS on the server; the server's service account needs Modify rights.</div>
+    </div>
+    <div id="locAzureFields">
+      <div class="form-row">
+        <div class="form-group">
+          <label>Container *</label>
+          <input type="text" id="locContainer" placeholder="dicom-archive">
+        </div>
+        <div class="form-group">
+          <label>Connection setting</label>
+          <input type="text" id="locConnectionKey" placeholder="default">
+        </div>
+      </div>
+      <div class="form-hint" style="margin-top:-8px;margin-bottom:12px">The name of the server setting that holds the connection string (secrets are never stored in the database). Empty = the server's default Azure connection.</div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>Role</label>
+        <select id="locRole">
+          <option value="archive">Archive (permanent)</option>
+          <option value="cache">Cache (purged by retention)</option>
+          <option value="relay">Relay (cloud routing staging)</option>
+        </select>
+      </div>
+      <div class="form-group" id="locStatusField">
+        <label>Status</label>
+        <select id="locStatus">
+          <option value="active">Active</option>
+          <option value="read_only">Read only (no new files)</option>
+          <option value="retired">Retired</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>Capacity (GB)</label>
+        <input type="number" id="locCapacity" min="1" placeholder="disk size">
+      </div>
+      <div class="form-group">
+        <label>Watermarks low / high %</label>
+        <div class="flex gap-2"><input type="number" id="locLow" min="1" max="99" value="80"><input type="number" id="locHigh" min="1" max="99" value="90"></div>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>Description</label>
+      <input type="text" id="locDesc">
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="saveLocation()">Save</button>
+    </div>
+  </div>
+
+  <!-- Storage Migration Modal -->
+  <div class="modal hidden" id="migrationModal">
+    <div class="modal-title">Migrate exams</div>
+    <div class="form-hint" style="margin-bottom:14px">Copies each instance, verifies its SHA-256, repoints the index, then deletes the source copy after the grace period. Tip: first point the agent at the new location so new exams already land there.</div>
+    <div class="form-row">
+      <div class="form-group"><label>From</label><select id="migSource" onchange="previewMigration()"></select></div>
+      <div class="form-group"><label>To</label><select id="migTarget" onchange="previewMigration()"></select></div>
+    </div>
+    <div class="form-group">
+      <label>Only exams received by</label>
+      <select id="migAgent" onchange="previewMigration()"></select>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>Delete source copies after (minutes)</label>
+        <input type="number" id="migGrace" min="0" max="10080" value="60">
+      </div>
+      <div class="form-group">
+        <label>Parallel copies</label>
+        <input type="number" id="migConcurrency" min="1" max="32" value="4">
+      </div>
+    </div>
+    <div class="form-check">
+      <input type="checkbox" id="migDeleteSource" checked>
+      <span style="font-size:13px">Delete source copies once moved (exams on legal hold are always kept)</span>
+    </div>
+    <div id="migPreview" style="margin-top:14px;font-size:13px"></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" id="migStartBtn" onclick="startMigration()">Start migration</button>
+    </div>
+  </div>
+
+  <!-- Retention Preview Modal -->
+  <div class="modal hidden" id="retentionModal" style="max-width:860px">
+    <div class="modal-title">Retention preview</div>
+    <div id="retentionPreviewBody" style="font-size:13px"></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">Close</button>
     </div>
   </div>
 
@@ -978,6 +1199,7 @@ function showPage(page) {
     metrics:      loadMetrics,
     testpacs:     loadTestPacs,
     topology:     loadTopology,
+    storage:      loadStorage,
   };
   loaders[page]?.();
 }
@@ -1133,7 +1355,7 @@ async function renderStudyList(filters = {}) {
               <td>${esc(s.description||'—')}</td>
               <td><span class="badge badge-blue">${s.modality||'—'}</span></td>
               <td>${s.series_count}</td>
-              <td>${s.instance_count}</td>
+              <td>${s.instance_count}${s.purged_count ? ` <span class="badge badge-muted" title="${s.purged_count} image(s) purged from cache storage">${s.purged_count === s.instance_count ? 'purged' : s.purged_count + ' purged'}</span>` : ''}${s.legal_hold ? ' <span class="badge badge-red" title="Legal hold">hold</span>' : ''}</td>
               <td class="font-mono">${s.accession||'—'}</td>
               <td onclick="event.stopPropagation()">
                 <div class="flex gap-2 items-center">
@@ -1185,7 +1407,10 @@ function routeStudyFromRow(studyUid) {
 }
 
 async function openStudy(studyUid, patientLabel, studyDate) {
-  const series = await api('GET', `/studies/${studyUid}/series`);
+  const [series, study] = await Promise.all([
+    api('GET', `/studies/${studyUid}/series`),
+    api('GET', `/studies/${studyUid}`).catch(() => null),
+  ]);
   state.studyBreadcrumb = [
     { label: 'Studies', fn: () => { state.studyBreadcrumb=[]; renderBreadcrumb(); renderStudyList(); } },
     { label: `${patientLabel} ${studyDate}`, fn: () => openStudy(studyUid, patientLabel, studyDate) },
@@ -1198,7 +1423,17 @@ async function openStudy(studyUid, patientLabel, studyDate) {
     <div style="margin-bottom:12px">
       <button class="btn btn-secondary btn-sm" onclick="openStudyHeader('${studyUid}')">${icon('tag')}View DICOM Header</button>
       <button class="btn btn-secondary btn-sm" onclick="openDownloadStudyModal('${studyUid}')">${icon('download')}Download Study</button>
+      ${study ? (study.legal_hold
+        ? `<button class="btn btn-sm btn-danger" onclick="setLegalHold('${studyUid}', false)" title="${esc(study.legal_hold_reason||'')}">Release legal hold</button>`
+        : `<button class="btn btn-sm btn-secondary" onclick="setLegalHold('${studyUid}', true)">Place legal hold</button>`) : ''}
     </div>
+    ${study?.legal_hold ? `<div class="alert-row warning">${icon('alert')}<span><strong>Legal hold</strong> since ${fmtTime(study.legal_hold_at)}: ${esc(study.legal_hold_reason||'')}. Never purged; migrations keep the source copy.</span></div>` : ''}
+    ${study?.storage?.length ? `<div style="margin-bottom:12px;font-size:12px" class="flex gap-2 items-center" >
+      <span class="text-muted">Stored:</span>
+      ${study.storage.map(x => `<span class="badge badge-${x.status === 'purged' ? 'muted' : x.role === 'cache' ? 'amber' : 'blue'}"
+          title="${x.instances} image(s), ${fmtBytes(x.bytes)}${x.purged_at ? ' — purged ' + fmtTime(x.purged_at) : ''}">
+          ${esc(x.location || '?')}${x.receiving_ae ? ' · ' + esc(x.receiving_ae) : ''} · ${x.instances} ${x.status === 'stored' ? '' : x.status}</span>`).join(' ')}
+    </div>` : ''}
     <div class="table-wrap">
       <table>
         <thead><tr><th>#</th><th>Description</th><th>Body Part</th><th>Laterality</th><th>View</th><th>Images</th><th></th></tr></thead>
@@ -1210,7 +1445,7 @@ async function openStudy(studyUid, patientLabel, studyDate) {
             <td>${s.body_part || '—'}</td>
             <td>${s.laterality ? `<span class="badge badge-purple">${s.laterality}</span>` : '—'}</td>
             <td>${s.view_position ? `<span class="badge badge-blue">${s.view_position}</span>` : '—'}</td>
-            <td>${s.instance_count}</td>
+            <td>${s.instance_count}${s.purged_count ? ` <span class="badge badge-muted">${s.purged_count} purged</span>` : ''}</td>
             <td onclick="event.stopPropagation()" style="white-space:nowrap">
               <button class="btn btn-sm btn-primary" onclick="openViewer('series','${s.series_uid}')" title="View images">${icon('eye')}View</button>
             </td>
@@ -1526,7 +1761,9 @@ async function loadAgents() {
       </td>
       <td class="font-mono text-muted">${a.host || '—'}</td>
       <td class="font-mono text-muted">${a.listen_port ?? '—'}</td>
-      <td>${a.storage_backend ? `<span class="badge badge-muted">${a.storage_backend}</span>` : '—'}</td>
+      <td>${a.archive_mode === 'cache'
+          ? `<span class="badge badge-amber" title="Exams purged by retention${a.retention_days != null ? ' after ' + a.retention_days + ' days' : ''}">Cache</span>`
+          : '<span class="badge badge-blue">Permanent</span>'}${a.cloud_relay_enabled ? ' <span class="badge badge-purple">Azure relay</span>' : ''}</td>
       <td class="font-mono">${(a.instances_received||0).toLocaleString()}</td>
       <td class="text-muted" style="font-size:12px">${fmtTime(a.first_seen)}</td>
       <td class="text-muted" style="font-size:12px">${lastSeen}</td>
@@ -1545,14 +1782,63 @@ async function loadAgents() {
   }).join('');
 }
 
-function openAgentModal(id) {
+async function openAgentModal(id) {
   _editingAgentId = id;
-  const a = state.agents.find(x => x.id === id);
+  let a = (state.agents || []).find(x => x.id === id);
+  if (!a || a.archive_mode === undefined) {
+    state.agents = await api('GET', '/agents');
+    a = state.agents.find(x => x.id === id);
+  }
   document.getElementById('agentAE').value      = a.ae_title;
   document.getElementById('agentDesc').value    = a.description || '';
   document.getElementById('agentEnabled').checked = a.enabled;
   document.getElementById('agentInstanceConcurrency').value = a.config_instance_concurrency ?? '';
+
+  state.locations = await api('GET', '/storage/locations');
+  const def = state.locations.find(l => l.is_default);
+  document.getElementById('agentArchiveMode').value = a.archive_mode || 'permanent';
+  document.getElementById('agentRetentionDays').value = a.retention_days ?? '';
+  document.getElementById('agentPurgeRequiresDelivery').checked = a.purge_requires_delivery !== false;
+  document.getElementById('agentCloudRelay').checked = !!a.cloud_relay_enabled;
+  state.agentPolicyOriginal = JSON.stringify(agentPolicyBody(a));
+  state.agentEditing = a;
+  agentPolicyModeChanged(a.storage_location_id ?? def?.id, a.relay_location_id);
   openModal('agentModal');
+}
+
+function agentPolicyBody(a) {
+  return {
+    archive_mode: a.archive_mode || 'permanent',
+    storage_location_id: a.storage_location_id ?? null,
+    retention_days: a.retention_days ?? null,
+    purge_requires_delivery: a.purge_requires_delivery !== false,
+    cloud_relay_enabled: !!a.cloud_relay_enabled,
+    relay_location_id: a.cloud_relay_enabled ? (a.relay_location_id ?? null) : null,
+  };
+}
+
+// Location dropdowns offer only locations valid for the chosen mode (archive vs cache).
+function agentPolicyModeChanged(selectedLoc, selectedRelay) {
+  const mode = document.getElementById('agentArchiveMode').value;
+  const locSel = document.getElementById('agentStorageLocation');
+  const relaySel = document.getElementById('agentRelayLocation');
+  const keepLoc = selectedLoc ?? parseInt(locSel.value);
+  const keepRelay = selectedRelay ?? parseInt(relaySel.value);
+  const wantRole = mode === 'cache' ? 'cache' : 'archive';
+  const usable = (state.locations || []).filter(l => l.role === wantRole && l.status === 'active');
+  locSel.innerHTML = usable.length
+    ? usable.map(l => `<option value="${l.id}" ${l.id === keepLoc ? 'selected' : ''}>${esc(l.name)}${l.is_default ? ' (default)' : ''} — ${l.kind === 'azure' ? 'Azure ' + esc(l.azure_container||'') : esc(l.root_path||'')}</option>`).join('')
+    : `<option value="">No active ${wantRole} location — add one on the Storage page</option>`;
+  const relays = (state.locations || []).filter(l => l.role === 'relay' && l.status === 'active');
+  relaySel.innerHTML = relays.length
+    ? relays.map(l => `<option value="${l.id}" ${l.id === keepRelay ? 'selected' : ''}>${esc(l.name)} — Azure ${esc(l.azure_container||'')}</option>`).join('')
+    : '<option value="">No relay location — add an Azure location with role "relay"</option>';
+  const relayOn = document.getElementById('agentCloudRelay').checked;
+  document.getElementById('agentCacheFields').classList.toggle('hidden', mode !== 'cache');
+  document.getElementById('agentRelayField').classList.toggle('hidden', !relayOn);
+  document.getElementById('agentPolicyHint').textContent = mode === 'cache'
+    ? 'Cache exams are removed after the retention period or when the cache passes its high watermark — only once they are safely delivered. Index records are kept and shown as purged.'
+    : 'A new location applies to newly received exams. Move existing exams with a migration on the Storage page.';
 }
 
 async function saveAgent() {
@@ -1562,10 +1848,325 @@ async function saveAgent() {
     enabled:     document.getElementById('agentEnabled').checked,
     config_instance_concurrency: icVal ? parseInt(icVal) || null : null,
   };
-  await api('PATCH', `/agents/${_editingAgentId}`, body);
+  const mode = document.getElementById('agentArchiveMode').value;
+  const relayOn = document.getElementById('agentCloudRelay').checked;
+  const days = document.getElementById('agentRetentionDays').value.trim();
+  const locVal = parseInt(document.getElementById('agentStorageLocation').value);
+  const def = (state.locations || []).find(l => l.is_default);
+  const policy = {
+    archive_mode: mode,
+    // The default location is stored as "no explicit location" so it follows the default.
+    storage_location_id: isNaN(locVal) ? null : (mode === 'permanent' && def && locVal === def.id && state.agentEditing.storage_location_id == null ? null : locVal),
+    retention_days: mode === 'cache' && days !== '' ? parseInt(days) : null,
+    purge_requires_delivery: document.getElementById('agentPurgeRequiresDelivery').checked,
+    cloud_relay_enabled: relayOn,
+    relay_location_id: relayOn ? (parseInt(document.getElementById('agentRelayLocation').value) || null) : null,
+  };
+  try {
+    await api('PATCH', `/agents/${_editingAgentId}`, body);
+    if (JSON.stringify(policy) !== state.agentPolicyOriginal)
+      await api('PUT', `/agents/${_editingAgentId}/storage-policy`, policy);
+  } catch (e) {
+    return toast(apiError(e), 'error');
+  }
   toast('Agent updated');
   closeModal();
-  if (state.page === 'topology') loadTopology(); else loadAgents();
+  if (state.page === 'topology') loadTopology();
+  else if (state.page === 'storage') loadStorage();
+  else loadAgents();
+}
+
+function apiError(e) {
+  try { const j = JSON.parse(e.message); return j.error || j.detail || j.title || e.message; } catch (_) { return e.message; }
+}
+
+// ── Storage ───────────────────────────────────────────────────────────────────
+function usageBar(pct, high, low) {
+  if (pct == null) return '<span class="text-muted">—</span>';
+  const cls = pct >= high ? 'crit' : pct >= low ? 'warn' : '';
+  return `<div class="flex items-center gap-2"><div class="usage-bar ${cls}" title="low ${low}% / high ${high}%">
+      <span style="width:${Math.min(100, pct)}%"></span><i style="left:${high}%"></i></div>
+    <span class="font-mono" style="font-size:12px">${pct}%</span></div>`;
+}
+
+function locStatusBadge(s) {
+  return `<span class="badge badge-${{active:'green', read_only:'amber', retired:'muted'}[s]||'muted'}">${(s||'').replace('_',' ')}</span>`;
+}
+function roleBadge(r) {
+  return `<span class="badge badge-${{archive:'blue', cache:'amber', relay:'purple'}[r]||'muted'}">${r}</span>`;
+}
+
+async function loadStorage() {
+  let rep, events;
+  try {
+    [rep, events] = await Promise.all([api('GET', '/storage/report'), api('GET', '/storage/events?limit=50')]);
+  } catch (e) { return toast('Could not load storage report: ' + apiError(e), 'error'); }
+  state.storageReport = rep;
+  state.locations = rep.locations;
+
+  document.getElementById('storageAlerts').innerHTML = rep.alerts.map(a =>
+    `<div class="alert-row ${a.level}">${icon('alert')}<span>${esc(a.message)}</span></div>`).join('');
+
+  document.getElementById('storageLocations').innerHTML = rep.locations.map(l => `
+    <tr>
+      <td><strong>${esc(l.name)}</strong>${l.is_default ? ' <span class="badge badge-muted">default</span>' : ''}
+        <div class="text-muted font-mono" style="font-size:11px">${esc(l.kind === 'azure' ? 'azure: ' + (l.azure_container||'') : (l.root_path||''))}${l.config_managed ? ' (server settings)' : ''}</div>
+        ${l.probe_error ? `<div style="font-size:11px;color:var(--red)">${esc(l.probe_error)}</div>` : ''}</td>
+      <td>${l.kind === 'azure' ? 'Azure' : 'NAS / folder'}</td>
+      <td>${roleBadge(l.role)}</td>
+      <td>${locStatusBadge(l.status)}</td>
+      <td class="font-mono" style="font-size:12px">${fmtBytes(l.stored_bytes)}<div class="text-muted">${(l.stored_instances||0).toLocaleString()} images${l.purged_instances ? ` · ${l.purged_instances.toLocaleString()} purged` : ''}</div></td>
+      <td>${usageBar(l.used_pct, l.high_watermark_pct, l.low_watermark_pct)}
+        <div class="text-muted" style="font-size:11px">${l.limit_bytes ? `${fmtBytes(l.used_bytes)} of ${fmtBytes(l.limit_bytes)}${l.capacity_bytes ? ' quota' : ' disk'}` : (l.kind === 'azure' ? 'no quota set' : '')}</div></td>
+      <td class="font-mono" style="font-size:12px">${l.growth_bytes_per_day ? fmtBytes(l.growth_bytes_per_day) + '/day' : '—'}
+        ${l.days_to_high_watermark != null && l.role === 'archive' ? `<div class="text-muted">high mark in ~${Math.round(l.days_to_high_watermark)} d</div>` : ''}</td>
+      <td style="font-size:12px">${(l.agents||[]).map(esc).join('<br>') || '<span class="text-muted">—</span>'}</td>
+      <td><div class="flex gap-2">
+        <button class="btn-icon" title="Edit" onclick="openLocationModal(${l.id})">${icon('edit')}</button>
+        ${!l.is_default && l.role === 'archive' && l.status === 'active' ? `<button class="btn btn-sm btn-secondary" onclick="makeDefaultLocation(${l.id}, '${esc(l.name)}')">Make default</button>` : ''}
+      </div></td>
+    </tr>`).join('');
+
+  document.getElementById('storageAgents').innerHTML = rep.agents.map(a => {
+    const blocked = Object.entries(a.blocked_by_reason || {});
+    const elsewhere = (a.stored_elsewhere || []);
+    const staging = a.staging_total_bytes ? Math.round(100 - 100 * a.staging_free_bytes / a.staging_total_bytes) : null;
+    return `<tr>
+      <td><div class="flex items-center gap-2"><div class="status-dot ${a.online ? 'green' : 'amber'}"></div><strong class="font-mono">${esc(a.ae_title)}</strong></div></td>
+      <td>${a.archive_mode === 'cache' ? '<span class="badge badge-amber">Cache</span>' : '<span class="badge badge-blue">Permanent</span>'}
+        ${a.cloud_relay_enabled ? `<div style="margin-top:3px"><span class="badge badge-purple">Azure relay</span> <span class="text-muted" style="font-size:11px">${esc(a.relay_location||'')}</span></div>` : ''}</td>
+      <td>${esc(a.location || '—')}${elsewhere.length ? `<div style="font-size:11px;color:var(--amber)">+ ${elsewhere.map(e => `${e.instances.toLocaleString()} in ${esc(e.location||'?')}`).join(', ')}</div>` : ''}</td>
+      <td class="font-mono" style="font-size:12px">${fmtBytes(a.stored_bytes)}<div class="text-muted">${(a.stored_exams||0).toLocaleString()} exams · ${(a.stored_instances||0).toLocaleString()} images</div>
+        <div class="text-muted">${a.growth_bytes_per_day ? fmtBytes(a.growth_bytes_per_day) + '/day' : ''}</div></td>
+      <td class="text-muted" style="font-size:12px">${a.oldest_stored ? fmtTime(a.oldest_stored) : '—'}<br>${a.newest_stored ? fmtTime(a.newest_stored) : ''}</td>
+      <td class="font-mono" style="font-size:12px">${a.purged_instances ? `${a.purged_instances.toLocaleString()} images<div class="text-muted">${fmtBytes(a.purged_bytes)}</div>` : '—'}
+        ${a.last_purge_at ? `<div class="text-muted">last ${timeSince(a.last_purge_at)}</div>` : ''}</td>
+      <td style="font-size:12px">${a.archive_mode === 'cache'
+          ? `${a.retention_days != null ? a.retention_days + ' days' : 'capacity only'}${a.purge_requires_delivery ? '<div class="text-muted">after delivery</div>' : ''}
+             ${a.purge_due_exams ? `<div><span class="badge badge-amber">${a.purge_due_exams} due</span></div>` : ''}
+             ${blocked.map(([r, n]) => `<div><span class="badge badge-red">${n} blocked: ${r.replace(/_/g,' ')}</span></div>`).join('')}`
+          : '<span class="text-muted">kept permanently</span>'}</td>
+      <td style="font-size:12px">${staging != null ? `${usageBar(staging, 90, 75)}<div class="text-muted">${fmtBytes(a.staging_free_bytes)} free</div>` : '—'}
+        ${a.staging_backlog ? `<div style="color:var(--amber)">${a.staging_backlog} staged</div>` : ''}</td>
+      <td><div class="flex gap-2">
+        <button class="btn-icon" title="Storage policy" onclick="openAgentModal(${a.id})">${icon('edit')}</button>
+        ${elsewhere.length ? `<button class="btn btn-sm btn-secondary" onclick="openMigrationModal(${elsewhere[0].location_id}, ${a.location_id}, '${esc(a.ae_title)}')">Consolidate</button>` : ''}
+      </div></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="9" class="text-muted" style="text-align:center;padding:20px">No agents registered</td></tr>';
+
+  const r = rep.retention;
+  document.getElementById('storageRetention').innerHTML = `
+    ${r.enabled ? '<span class="badge badge-green">enabled</span>' : '<span class="badge badge-red">disabled</span>'}
+    &nbsp; Last run: ${r.last_run_at ? `${timeSince(r.last_run_at)} — ${esc(r.last_run_summary||'')}` : 'not yet (runs hourly)'}
+    &nbsp;·&nbsp; Due now: <strong>${r.due_exams}</strong> exam(s), ${fmtBytes(r.due_bytes)}
+    &nbsp;·&nbsp; Blocked: <strong>${r.blocked_exams}</strong>`;
+
+  const locName = id => (rep.locations.find(l => l.id === id) || {}).name || `#${id}`;
+  document.getElementById('storageMigrations').innerHTML = rep.migrations.map(m => {
+    const pct = m.total_instances ? Math.round(100 * (m.copied_instances + m.failed_instances) / m.total_instances) : (m.status === 'completed' ? 100 : 0);
+    return `<tr>
+      <td class="font-mono">${m.id}</td>
+      <td>${esc(locName(m.source_location_id))} → ${esc(locName(m.target_location_id))}</td>
+      <td>${m.agent_ae ? esc(m.agent_ae) : '<span class="text-muted">all exams</span>'}</td>
+      <td>${statusBadge(m.status)}${m.last_error ? `<div style="font-size:11px;color:var(--red);max-width:260px" class="truncate" title="${esc(m.last_error)}">${esc(m.last_error)}</div>` : ''}</td>
+      <td style="font-size:12px">${usageBar(Math.min(100, pct), 101, 101)}
+        <div class="text-muted">${m.copied_instances.toLocaleString()} / ${(m.total_instances ?? 0).toLocaleString()} · ${fmtBytes(m.copied_bytes)}${m.failed_instances ? ` · <span style="color:var(--red)">${m.failed_instances} failed</span>` : ''}</div></td>
+      <td style="font-size:12px">${m.delete_source ? `${m.source_deleted.toLocaleString()} deleted` : 'kept'}</td>
+      <td class="text-muted" style="font-size:12px">${fmtTime(m.started_at || m.created_at)}</td>
+      <td><div class="flex gap-2">
+        ${['queued','running'].includes(m.status) ? `<button class="btn btn-sm btn-secondary" onclick="migrationAction(${m.id},'pause')">Pause</button>` : ''}
+        ${m.status === 'paused' ? `<button class="btn btn-sm btn-secondary" onclick="migrationAction(${m.id},'resume')">Resume</button>` : ''}
+        ${['queued','running','paused'].includes(m.status) ? `<button class="btn btn-sm btn-danger" onclick="migrationAction(${m.id},'cancel')">Cancel</button>` : ''}
+        ${['completed','failed'].includes(m.status) && m.failed_instances ? `<button class="btn btn-sm btn-amber" onclick="migrationAction(${m.id},'retry-failed')">Retry failed</button>` : ''}
+      </div></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="8" class="text-muted" style="text-align:center;padding:20px">No migrations in the last 7 days</td></tr>';
+
+  document.getElementById('storageEvents').innerHTML = events.map(e => `
+    <tr>
+      <td class="text-muted" style="font-size:12px;white-space:nowrap">${fmtTime(e.at)}</td>
+      <td><span class="badge badge-muted">${esc(e.event.replace(/_/g,' '))}</span></td>
+      <td style="font-size:12px">${esc(e.actor||'—')}</td>
+      <td class="font-mono" style="font-size:12px">${esc(e.agent_ae||'')}</td>
+      <td class="font-mono truncate" style="font-size:11px;max-width:160px" title="${esc(e.study_uid||'')}">${esc(e.study_uid||'')}</td>
+      <td class="font-mono" style="font-size:12px">${e.instances ?? ''}</td>
+      <td class="font-mono" style="font-size:12px">${e.bytes ? fmtBytes(e.bytes) : ''}</td>
+      <td style="font-size:12px">${esc(e.detail||'')}</td>
+    </tr>`).join('') || '<tr><td colspan="8" class="text-muted" style="text-align:center;padding:20px">No storage events yet</td></tr>';
+
+  // Keep refreshing while a migration is moving data.
+  clearTimeout(state.storageTimer);
+  if (rep.migrations.some(m => ['queued','running'].includes(m.status)))
+    state.storageTimer = setTimeout(() => { if (state.page === 'storage') loadStorage(); }, 5000);
+}
+
+function locationKindChanged() {
+  const azure = document.getElementById('locKind').value === 'azure';
+  document.getElementById('locPathField').classList.toggle('hidden', azure);
+  document.getElementById('locAzureFields').classList.toggle('hidden', !azure);
+}
+
+function openLocationModal(id) {
+  const l = id ? (state.locations || []).find(x => x.id === id) : null;
+  state.editingLocationId = l ? l.id : null;
+  document.getElementById('locationModalTitle').textContent = l ? `Edit location "${l.name}"` : 'Add storage location';
+  const set = (el, v) => { document.getElementById(el).value = v ?? ''; };
+  set('locName', l?.name); set('locKind', l?.kind || 'local'); set('locRootPath', l?.root_path);
+  set('locContainer', l?.azure_container); set('locConnectionKey', l?.connection_key);
+  set('locRole', l?.role || 'archive'); set('locStatus', l?.status || 'active');
+  set('locCapacity', l?.capacity_bytes ? Math.round(l.capacity_bytes / 1e9) : '');
+  set('locLow', l?.low_watermark_pct ?? 80); set('locHigh', l?.high_watermark_pct ?? 90);
+  set('locDesc', l?.description);
+  // Where a location points is fixed once created: moving data is a migration.
+  ['locName','locKind','locRootPath','locContainer','locConnectionKey'].forEach(f => document.getElementById(f).disabled = !!l);
+  document.getElementById('locStatusField').classList.toggle('hidden', !l);
+  locationKindChanged();
+  openModal('locationModal');
+}
+
+async function saveLocation() {
+  const v = id => document.getElementById(id).value.trim();
+  const capGb = v('locCapacity');
+  try {
+    if (state.editingLocationId) {
+      await api('PATCH', `/storage/locations/${state.editingLocationId}`, {
+        description: v('locDesc'), role: v('locRole'), status: v('locStatus'),
+        capacity_bytes: capGb ? Math.round(parseFloat(capGb) * 1e9) : null, clear_capacity: !capGb,
+        high_watermark_pct: parseInt(v('locHigh')), low_watermark_pct: parseInt(v('locLow')),
+      });
+    } else {
+      await api('POST', '/storage/locations', {
+        name: v('locName'), kind: v('locKind'),
+        root_path: v('locKind') === 'local' ? v('locRootPath') : null,
+        azure_container: v('locKind') === 'azure' ? v('locContainer') : null,
+        connection_key: v('locKind') === 'azure' ? (v('locConnectionKey') || null) : null,
+        role: v('locRole'), capacity_bytes: capGb ? Math.round(parseFloat(capGb) * 1e9) : null,
+        high_watermark_pct: parseInt(v('locHigh')), low_watermark_pct: parseInt(v('locLow')),
+        description: v('locDesc') || null,
+      });
+    }
+  } catch (e) { return toast(apiError(e), 'error'); }
+  toast('Location saved');
+  closeModal();
+  loadStorage();
+}
+
+async function makeDefaultLocation(id, name) {
+  if (!confirm(`Make "${name}" the default location?\n\nAgents that follow the default today are pinned to the current default, so nothing they write moves. New agents (and agents without a policy) will write to "${name}".`)) return;
+  try { await api('POST', `/storage/locations/${id}/make-default`); }
+  catch (e) { return toast(apiError(e), 'error'); }
+  toast('Default location changed');
+  loadStorage();
+}
+
+async function openMigrationModal(sourceId, targetId, agentAe) {
+  if (!state.storageReport) await loadStorage();
+  const locs = state.storageReport.locations.filter(l => l.role !== 'relay');
+  const opts = (sel, filter) => locs.filter(filter).map(l =>
+    `<option value="${l.id}" ${l.id === sel ? 'selected' : ''}>${esc(l.name)} (${l.role}, ${l.status.replace('_',' ')})</option>`).join('');
+  document.getElementById('migSource').innerHTML = opts(sourceId, l => l.stored_instances > 0 || l.id === sourceId);
+  document.getElementById('migTarget').innerHTML = opts(targetId, l => l.status === 'active');
+  document.getElementById('migAgent').innerHTML = '<option value="">All agents</option>' +
+    state.storageReport.agents.map(a => `<option value="${esc(a.ae_title)}" ${a.ae_title === agentAe ? 'selected' : ''}>${esc(a.ae_title)}</option>`).join('');
+  openModal('migrationModal');
+  previewMigration();
+}
+
+function migrationBody(dryRun) {
+  return {
+    source_location_id: parseInt(document.getElementById('migSource').value),
+    target_location_id: parseInt(document.getElementById('migTarget').value),
+    agent_ae: document.getElementById('migAgent').value || null,
+    delete_source: document.getElementById('migDeleteSource').checked,
+    source_delete_grace_minutes: parseInt(document.getElementById('migGrace').value) || 0,
+    concurrency: parseInt(document.getElementById('migConcurrency').value) || 4,
+    dry_run: dryRun,
+  };
+}
+
+async function previewMigration() {
+  const box = document.getElementById('migPreview');
+  const btn = document.getElementById('migStartBtn');
+  const body = migrationBody(true);
+  if (isNaN(body.source_location_id) || isNaN(body.target_location_id)) { box.innerHTML = ''; btn.disabled = true; return; }
+  box.innerHTML = '<span class="text-muted">Checking…</span>';
+  try {
+    const p = await api('POST', '/storage/migrations', body);
+    const warn = [];
+    if (p.target_has_room === false) warn.push(`Target has only ${fmtBytes(p.target_free_bytes)} free.`);
+    if (p.agents_still_writing_to_source.length) warn.push(`Still writing to the source: ${p.agents_still_writing_to_source.map(esc).join(', ')} — their new exams will stay there. Point them at the target first.`);
+    if (p.conflicting_migration) warn.push('Another migration involving this source is still active.');
+    box.innerHTML = `<div><strong>${p.instances.toLocaleString()}</strong> image(s), <strong>${fmtBytes(p.bytes) || '0B'}</strong> to move from <strong>${esc(p.source)}</strong> to <strong>${esc(p.target)}</strong>${p.target_free_bytes != null ? ` (target free: ${fmtBytes(p.target_free_bytes)})` : ''}.</div>
+      ${warn.map(w => `<div class="alert-row warning" style="margin-top:8px">${icon('alert')}<span>${w}</span></div>`).join('')}`;
+    btn.disabled = p.instances === 0 || p.target_has_room === false || p.conflicting_migration;
+  } catch (e) {
+    box.innerHTML = `<div class="alert-row critical">${icon('alert')}<span>${esc(apiError(e))}</span></div>`;
+    btn.disabled = true;
+  }
+}
+
+async function startMigration() {
+  try { await api('POST', '/storage/migrations', migrationBody(false)); }
+  catch (e) { return toast(apiError(e), 'error'); }
+  toast('Migration queued');
+  closeModal();
+  loadStorage();
+}
+
+async function migrationAction(id, action) {
+  if (action === 'cancel' && !confirm('Cancel this migration? Instances already moved stay at the target; pending source deletions are abandoned (the source copies are kept).')) return;
+  try { await api('POST', `/storage/migrations/${id}/${action}`); }
+  catch (e) { return toast(apiError(e), 'error'); }
+  loadStorage();
+}
+
+async function runRetentionNow() {
+  if (!confirm('Run cache retention now? Exams that are due and safe to purge will have their files deleted.')) return;
+  try { await api('POST', '/storage/retention/run'); }
+  catch (e) { return toast(apiError(e), 'error'); }
+  toast('Retention run started');
+  setTimeout(loadStorage, 3000);
+}
+
+async function openRetentionPreview() {
+  const body = document.getElementById('retentionPreviewBody');
+  body.innerHTML = '<span class="text-muted">Working out what would be purged…</span>';
+  openModal('retentionModal');
+  let p;
+  try { p = await api('GET', '/storage/retention/preview?limit=200'); }
+  catch (e) { body.innerHTML = esc(apiError(e)); return; }
+  const locName = id => ((state.locations || []).find(l => l.id === id) || {}).name || `#${id}`;
+  const row = (x, label) => `<tr>
+      <td class="font-mono">${esc(x.exam.agent_ae)}</td><td>${esc(locName(x.exam.location_id))}</td>
+      <td class="font-mono truncate" style="max-width:220px" title="${esc(x.exam.study_uid)}">${esc(x.exam.study_uid)}</td>
+      <td style="font-size:12px">${fmtTime(x.exam.last_received)}</td>
+      <td class="font-mono">${x.exam.instances}</td><td class="font-mono">${fmtBytes(x.exam.bytes)}</td>
+      <td>${label}</td></tr>`;
+  body.innerHTML = `
+    <div style="margin-bottom:10px">Would purge <strong>${p.purge_count}</strong> exam(s), ${fmtBytes(p.purge_bytes) || '0B'}. Blocked: <strong>${p.blocked_count}</strong>
+      ${Object.entries(p.blocked_by_reason).map(([r,n]) => `<span class="badge badge-red">${n} ${r.replace(/_/g,' ')}</span>`).join(' ')}</div>
+    ${p.locations.map(u => `<div style="margin-bottom:6px">${esc(locName(u.location_id))}: ${usageBar(u.used_pct, u.high_watermark_pct, u.low_watermark_pct)}</div>`).join('')}
+    <div class="table-wrap no-hover" style="margin-top:10px"><table>
+      <thead><tr><th>Agent</th><th>Location</th><th>Study</th><th>Last received</th><th>Images</th><th>Size</th><th>Outcome</th></tr></thead>
+      <tbody>
+        ${p.purge.map(x => row(x, `<span class="badge badge-amber">purge (${x.reason})</span>`)).join('')}
+        ${p.blocked.map(x => row(x, `<span class="badge badge-red">${x.reason.replace(/_/g,' ')}</span>`)).join('')}
+        ${!p.purge.length && !p.blocked.length ? '<tr><td colspan="7" class="text-muted" style="text-align:center;padding:20px">Nothing is due</td></tr>' : ''}
+      </tbody></table></div>`;
+}
+
+async function setLegalHold(studyUid, hold) {
+  let reason = null;
+  if (hold) {
+    reason = prompt('Reason for the legal hold (required). Held exams are never purged and migrations keep their source copy.');
+    if (!reason) return;
+  } else if (!confirm('Release the legal hold on this study?')) return;
+  try { await api('POST', `/studies/${studyUid}/legal-hold`, { hold, reason }); }
+  catch (e) { return toast(apiError(e), 'error'); }
+  toast(hold ? 'Legal hold placed' : 'Legal hold released');
+  const ctx = _headerStudyContext;
+  if (ctx) openStudy(ctx.studyUid, ctx.patientLabel, ctx.studyDate);
 }
 
 async function deleteAgentConfirm(id, ae) {

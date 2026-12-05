@@ -4,7 +4,10 @@ using Microsoft.EntityFrameworkCore;
 
 namespace DicomArchive.Server.Services.QueryRetrieve;
 
-public sealed record RetrieveItem(string InstanceUid, string BlobKey, long? SizeBytes);
+public sealed record RetrieveItem(string InstanceUid, string BlobKey, long? SizeBytes, int? StorageLocationId = null)
+{
+    public BlobRef Blob => new(StorageLocationId, BlobKey);
+}
 
 /// <summary>
 /// C-FIND and retrieve resolution over the archive index. Only stored instances are visible: a study
@@ -257,7 +260,7 @@ public sealed class ArchiveQueryService(ArchiveDbContext db, QrOptions options)
              .WhereIn(i => i.InstanceUid, sops);
         return await q
             .OrderBy(i => i.Series.Exam.StudyDate).ThenBy(i => i.Series.SeriesNumber).ThenBy(i => i.InstanceNumber)
-            .Select(i => new RetrieveItem(i.InstanceUid, i.BlobKey, i.SizeBytes))
+            .Select(i => new RetrieveItem(i.InstanceUid, i.BlobKey, i.SizeBytes, i.StorageLocationId))
             .ToListAsync(ct);
     }
 }

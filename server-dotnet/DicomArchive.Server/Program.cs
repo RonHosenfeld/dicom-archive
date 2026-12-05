@@ -74,8 +74,13 @@ builder.Services.AddSingleton(DicomArchive.Server.Services.QueryRetrieve.QrOptio
 builder.Services.AddScoped<DicomArchive.Server.Services.QueryRetrieve.ArchiveQueryService>();
 builder.Services.AddHostedService<DicomArchive.Server.Services.QueryRetrieve.QrScpService>();
 builder.Services.AddSingleton<StorageVolumeRegistry>();
+builder.Services.AddSingleton<StorageLocationRegistry>();
 builder.Services.AddScoped<StorageService>();
 builder.Services.AddHostedService<QueueProcessorService>();
+builder.Services.AddHostedService<StorageMigrationService>();
+builder.Services.AddHostedService<RelayStagingService>();
+builder.Services.AddSingleton<RetentionService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<RetentionService>());
 builder.Services.AddHostedService<DicomArchive.Server.Services.Import.ImportService>();
 builder.Services.AddHealthChecks().AddCheck<StorageHealthCheck>("storage");
 builder.Services.AddHttpClient();
@@ -107,6 +112,7 @@ using (var scope = app.Services.CreateScope())
 {
     var initLogger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
     await SchemaInitializer.RunAsync(scope.ServiceProvider, initLogger);
+    await RetentionService.RecoverInterruptedAsync(scope.ServiceProvider, initLogger);
 }
 
 // ── API routes ────────────────────────────────────────────────────────────────
@@ -121,6 +127,7 @@ MetricsEndpoints.Map(app);
 TopologyEndpoints.Map(app);
 TestPacsEndpoints.Map(app);
 ImportEndpoints.Map(app);
+StorageEndpoints.Map(app);
 PriorEndpoints.Map(app);
 Hl7Endpoints.Map(app);
 

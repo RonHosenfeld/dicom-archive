@@ -68,6 +68,7 @@ PostgreSQL with idempotent DDL (`CREATE TABLE IF NOT EXISTS`) — no EF Core mig
 **Core tables:** patients, exams, series, instances (DICOM hierarchy).
 **Routing tables:** ae_destinations, routing_rules, rule_destinations (join), routing_log.
 **Agent registry:** agents (tracks online/offline status via heartbeats).
+**Storage:** storage_locations (NAS/Azure, role archive|cache|relay; the `config_managed` default follows STORAGE_BACKEND), instances.storage_location_id (+ status 'purged'), agents' storage policy columns (archive_mode, retention_days, cloud relay), storage_migrations/_items, relay_items, storage_events (audit), exams.legal_hold.
 **Traffic tracking:** qr_transfer_log (one row per C-MOVE/C-GET); routing_log.last_activity_at (set on claim/success/failure) drives the Topology page's activity feed and traffic.
 
 ## Key .NET Server Structure (server-dotnet/DicomArchive.Server/)
@@ -75,7 +76,8 @@ PostgreSQL with idempotent DDL (`CREATE TABLE IF NOT EXISTS`) — no EF Core mig
 - `Program.cs` — DI setup, schema init, endpoint mapping
 - `Data/SchemaInitializer.cs` — DDL initialization
 - `Services/RouterService.cs` — Rule evaluation, C-STORE SCU sending, OpenTelemetry tracing
-- `Services/StorageService.cs` — Blob retrieval (local/S3/Azure)
+- `Services/StorageService.cs` — Blob access by `BlobRef(locationId, key)`; `Services/Storage/` — per-location stores (`BlobStores.cs`), `StorageLocationRegistry`, pure rules (`StoragePolicy`, `RetentionPlanner`, unit-tested), background `StorageMigrationService`, `RetentionService`, `RelayStagingService`
+- `Endpoints/StorageEndpoints.cs` — locations, agent storage policy, migrations, retention preview/run, legal hold, `/api/storage/report`, audit events
 - `Services/QueueProcessorService.cs` — Background routing queue (IServiceScopeFactory for DI scoping)
 - `Services/DicomSender.cs` — C-STORE SCU shared by routing and C-MOVE
 - `Services/QueryRetrieve/` — Q/R SCP (`QR_ENABLED`, `QR_AE_TITLE`, `QR_LISTEN_PORT`): C-FIND over the index, C-MOVE to enabled direct-mode destinations, C-GET

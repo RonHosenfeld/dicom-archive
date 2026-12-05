@@ -17,12 +17,13 @@ public static class DicomHeaderEndpoints
     {
         var inst = await db.Instances.FirstOrDefaultAsync(i => i.InstanceUid == instanceUid);
         if (inst is null) return Results.NotFound();
+        if (DicomBlobResults.Unavailable(inst) is { } gone) return gone;
 
         // Local backend: parse the stored file in place (no copy); header-only read.
         LocalBlobFile blob;
         try
         {
-            blob = await storage.GetLocalFileAsync(inst.BlobKey);
+            blob = await storage.GetLocalFileAsync(inst.Blob());
         }
         catch (FileNotFoundException)
         {

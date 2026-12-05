@@ -28,11 +28,12 @@ public static class WadoEndpoints
         string studyUid, string seriesUid, string instanceUid, CancellationToken ct)
     {
         var inst = await db.Instances.AsNoTracking()
-            .FirstOrDefaultAsync(i => i.InstanceUid == instanceUid && i.Status == "stored", ct);
+            .FirstOrDefaultAsync(i => i.InstanceUid == instanceUid, ct);
         if (inst is null) return Results.NotFound();
+        if (DicomBlobResults.Unavailable(inst) is { } gone) return gone;
 
         // Streamed: memory use is constant regardless of object size (DBT can be GBs).
-        return await DicomBlobResults.MultipartAsync(ctx, storage, logger, inst.BlobKey, ct);
+        return await DicomBlobResults.MultipartAsync(ctx, storage, logger, inst.Blob(), ct);
     }
 
     static async Task<IResult> Metadata(
@@ -56,7 +57,7 @@ public static class WadoEndpoints
         ArchiveDbContext db, StorageService storage, string seriesUid)
     {
         var instances = await db.Instances
-            .Where(i => i.Series.SeriesUid == seriesUid)
+            .Where(i => i.Series.SeriesUid == seriesUid && i.Status == "stored")
             .OrderBy(i => i.InstanceNumber)
             .ToListAsync();
 
@@ -64,7 +65,7 @@ public static class WadoEndpoints
 
         var urls = instances.Select(i =>
         {
-            var (url, expiresAt) = storage.GenerateReadUrl(i.BlobKey, i.InstanceUid);
+            var (url, expiresAt) = storage.GenerateReadUrl(i.Blob(), i.InstanceUid);
             return new
             {
                 instanceUid    = i.InstanceUid,
@@ -88,8 +89,9 @@ public static class WadoEndpoints
         var inst = await db.Instances
             .FirstOrDefaultAsync(i => i.InstanceUid == instanceUid);
         if (inst is null) return Results.NotFound();
+        if (DicomBlobResults.Unavailable(inst) is { } gone) return gone;
 
-        var (url, expiresAt) = storage.GenerateReadUrl(inst.BlobKey, inst.InstanceUid);
+        var (url, expiresAt) = storage.GenerateReadUrl(inst.Blob(), inst.InstanceUid);
         return Results.Ok(new { url, expiresAt = expiresAt.ToString("o") });
     }
 }

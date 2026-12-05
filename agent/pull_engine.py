@@ -10,6 +10,7 @@ Follows the same start/stop/worker pattern as uploader.py.
 import os
 import shutil
 import asyncio
+import hashlib
 import logging
 import tempfile
 from pathlib import Path
@@ -23,6 +24,12 @@ logger = logging.getLogger("dicom-agent")
 
 MAX_RETRIES = 3
 RETRY_DELAY = 5  # seconds
+# Large DBT objects over a slow WAN can take many minutes: bound inactivity, not total time.
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=300)
+
+
+class IntegrityError(Exception):
+    """Downloaded bytes do not match the SHA-256 the server published."""
 
 
 class PullEngine:
@@ -43,12 +50,15 @@ class PullEngine:
         self.instance_concurrency = instance_concurrency
         self._tasks: list[asyncio.Task] = []
         self._session: aiohttp.ClientSession | None = None
+        # Cloud relay downloads go straight to Azure with a SAS URL: no API key on those requests.
+        self._relay_session: aiohttp.ClientSession | None = None
 
     async def start(self):
         self._session = aiohttp.ClientSession(
             headers={"X-Api-Key": self.api_key},
-            timeout=aiohttp.ClientTimeout(total=60),
+            timeout=HTTP_TIMEOUT,
         )
+        self._relay_session = aiohttp.ClientSession(timeout=HTTP_TIMEOUT)
         for i in range(self.workers):
             task = asyncio.create_task(self._worker(i), name=f"pull-worker-{i}")
             self._tasks.append(task)
@@ -64,6 +74,8 @@ class PullEngine:
             task.cancel()
         if self._session:
             await self._session.close()
+        if self._relay_session:
+            await self._relay_session.close()
 
     async def _worker(self, worker_id: int):
         while True:
@@ -112,8 +124,8 @@ class PullEngine:
         dest_id = command.get("destination_id")
         routing_log_id = command.get("id")
 
-        # 1. Get instance list for this study
-        instances = await self._get_instances(study_uid)
+        # 1. Get instance list for this study (relayed routes: staged copies with Azure URLs)
+        instances = await self._get_instances(study_uid, routing_log_id)
         if instances is None:
             logger.error("[W%d] Could not retrieve instance list for study %s", worker_id, study_uid)
             return False
@@ -136,9 +148,14 @@ class PullEngine:
         )
         success_count = sum(1 for r in results if r)
 
-        # 3. Acknowledge delivery to server
+        # 3. Acknowledge delivery to server — or report the failure (the server re-publishes
+        #    the route after its claim expires)
         if success_count == len(instances) and routing_log_id:
             await self._ack_delivery(routing_log_id)
+        elif routing_log_id:
+            await self._report_failure(
+                routing_log_id, success_count,
+                f"delivered {success_count}/{len(instances)} instance(s) to {dest_ae}@{dest_host}:{dest_port}")
 
         logger.info("[W%d] Study %s: delivered %d/%d instances",
                     worker_id, study_uid, success_count, len(instances))
@@ -150,7 +167,7 @@ class PullEngine:
         instance_uid = inst.get("instance_uid", "")
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                tmp_path = await self._download_instance(instance_uid, destination_id=destination_id)
+                tmp_path = await self._download_instance(inst, destination_id=destination_id)
                 if tmp_path is None:
                     logger.error("[W%d] Download failed for %s (attempt %d/%d)",
                                  worker_id, instance_uid, attempt, MAX_RETRIES)
@@ -180,10 +197,12 @@ class PullEngine:
                 await asyncio.sleep(RETRY_DELAY * attempt)
         return False
 
-    async def _get_instances(self, study_uid: str) -> list | None:
+    async def _get_instances(self, study_uid: str, route_id: int | None = None) -> list | None:
         assert self._session
         try:
             url = f"{self.server_url}/ingest/studies/{study_uid}/instances"
+            if route_id is not None:
+                url += f"?route_id={route_id}"
             async with self._session.get(url) as resp:
                 if resp.status != 200:
                     body = await resp.text()
@@ -194,25 +213,46 @@ class PullEngine:
             logger.warning("Instance list request failed: %s", e)
             return None
 
-    async def _download_instance(self, instance_uid: str, destination_id: int | None = None) -> str | None:
-        assert self._session
+    async def _download_instance(self, inst: dict, destination_id: int | None = None) -> str | None:
+        """
+        Downloads one instance to a private temp dir. Cloud relay entries carry a direct
+        Azure SAS ``download_url`` and the ``download_sha256`` of the staged bytes; the file
+        is rejected (and retried) if the hash does not match.
+        """
+        assert self._session and self._relay_session
+        instance_uid = inst.get("instance_uid", "")
+        relay_url = inst.get("download_url")
+        expected = inst.get("download_sha256")
+        tmp_dir = None
         try:
-            url = f"{self.server_url}/ingest/instances/{instance_uid}/download"
-            if destination_id is not None:
-                url += f"?destination_id={destination_id}"
-            async with self._session.get(url) as resp:
+            if relay_url:
+                session, url = self._relay_session, relay_url
+            else:
+                session = self._session
+                url = f"{self.server_url}/ingest/instances/{instance_uid}/download"
+                if destination_id is not None:
+                    url += f"?destination_id={destination_id}"
+            async with session.get(url) as resp:
                 if resp.status != 200:
                     body = await resp.text()
-                    logger.warning("Download %s returned %d: %s", instance_uid, resp.status, body[:500])
+                    logger.warning("Download %s%s returned %d: %s", instance_uid,
+                                   " (relay)" if relay_url else "", resp.status, body[:500])
                     return None
                 tmp_dir = tempfile.mkdtemp(prefix="pull_")
                 tmp_path = os.path.join(tmp_dir, f"{instance_uid}.dcm")
+                digest = hashlib.sha256()
                 with open(tmp_path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(65536):
+                    async for chunk in resp.content.iter_chunked(1 << 20):
+                        digest.update(chunk)
                         f.write(chunk)
-                return tmp_path
+            if expected and digest.hexdigest().lower() != expected.lower():
+                raise IntegrityError(f"SHA-256 mismatch for {instance_uid}: "
+                                     f"got {digest.hexdigest()}, expected {expected}")
+            return tmp_path
         except Exception as e:
             logger.warning("Download failed for %s: %s", instance_uid, e)
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
             return None
 
     def _cstore(self, dcm_path: str, ae_title: str, host: str, port: int) -> bool:
@@ -247,6 +287,16 @@ class PullEngine:
         except Exception as e:
             logger.exception("C-STORE exception: %s", e)
             return False
+
+    async def _report_failure(self, routing_log_id: int, delivered: int, error: str):
+        assert self._session
+        try:
+            url = f"{self.server_url}/ingest/remote-routing/{routing_log_id}/fail"
+            async with self._session.post(url, json={"error": error, "delivered": delivered}) as resp:
+                if resp.status != 200:
+                    logger.warning("Failure report returned %d", resp.status)
+        except Exception as e:
+            logger.warning("Failure report request failed: %s", e)
 
     async def _ack_delivery(self, routing_log_id: int):
         assert self._session

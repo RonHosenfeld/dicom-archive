@@ -445,7 +445,7 @@ public class RouterService(
             {
                 try
                 {
-                    var blob = await storage.GetLocalFileAsync(entry.Instance!.BlobKey);
+                    var blob = await storage.GetLocalFileAsync(entry.Instance!.Blob());
                     try
                     {
                         var dicomFile = await DicomFile.OpenAsync(blob.Path, FileReadOption.ReadLargeOnDemand);

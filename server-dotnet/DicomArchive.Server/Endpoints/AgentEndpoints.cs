@@ -33,6 +33,9 @@ public static class AgentEndpoints
             a.FirstSeen, a.LastSeen,
             a.InstancesReceived,
             config_instance_concurrency = a.ConfigInstanceConcurrency,
+            a.StagingBacklog, a.StagingOldestSeconds,
+            a.ArchiveMode, a.StorageLocationId, a.RetentionDays, a.PurgeRequiresDelivery,
+            a.CloudRelayEnabled, a.RelayLocationId, a.PolicyUpdatedAt,
             Online    = a.LastSeen >= onlineCutoff,
             RuleCount = ruleCountByAe.GetValueOrDefault(a.AeTitle, 0),
         });

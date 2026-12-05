@@ -8,6 +8,11 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
     public DbSet<Exam> Exams => Set<Exam>();
     public DbSet<PatientIdentityConflict> IdentityConflicts => Set<PatientIdentityConflict>();
     public DbSet<StorageVolume> StorageVolumes => Set<StorageVolume>();
+    public DbSet<StorageLocation> StorageLocations => Set<StorageLocation>();
+    public DbSet<StorageEvent> StorageEvents => Set<StorageEvent>();
+    public DbSet<RelayItem> RelayItems => Set<RelayItem>();
+    public DbSet<StorageMigration> StorageMigrations => Set<StorageMigration>();
+    public DbSet<StorageMigrationItem> StorageMigrationItems => Set<StorageMigrationItem>();
     public DbSet<ImportJob> ImportJobs => Set<ImportJob>();
     public DbSet<ImportFile> ImportFiles => Set<ImportFile>();
     public DbSet<PriorRouteRequest> PriorRouteRequests => Set<PriorRouteRequest>();
@@ -55,6 +60,9 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(x => x.Modalities).HasColumnName("modalities");
             e.Property(x => x.ReferringPhysician).HasColumnName("referring_physician");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.Property(x => x.LegalHold).HasColumnName("legal_hold");
+            e.Property(x => x.LegalHoldReason).HasColumnName("legal_hold_reason");
+            e.Property(x => x.LegalHoldAt).HasColumnName("legal_hold_at");
             e.HasOne(x => x.Patient).WithMany(p => p.Exams).HasForeignKey(x => x.PatientId);
         });
 
@@ -96,6 +104,10 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(i => i.SendingAe).HasColumnName("sending_ae");
             e.Property(i => i.ReceivingAe).HasColumnName("receiving_ae");
             e.Property(i => i.Status).HasColumnName("status");
+            e.Property(i => i.StorageLocationId).HasColumnName("storage_location_id");
+            e.Property(i => i.PrevStorageLocationId).HasColumnName("prev_storage_location_id");
+            e.Property(i => i.PrevBlobKey).HasColumnName("prev_blob_key");
+            e.Property(i => i.PurgedAt).HasColumnName("purged_at");
             e.HasOne(i => i.Series).WithMany(s => s.Instances).HasForeignKey(i => i.SeriesId);
         });
 
@@ -197,6 +209,10 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(r => r.ResendAfterAck).HasColumnName("resend_after_ack");
             e.HasOne(r => r.Rule).WithMany().HasForeignKey(r => r.RuleId);
             e.HasOne(r => r.Destination).WithMany().HasForeignKey(r => r.DestinationId);
+            e.Property(r => r.RelayLocationId).HasColumnName("relay_location_id");
+            e.Property(r => r.RelayStagedAt).HasColumnName("relay_staged_at");
+            e.Property(r => r.RelayAttemptedAt).HasColumnName("relay_attempted_at");
+            e.Property(r => r.RelayError).HasColumnName("relay_error");
         });
 
         // ── patient_identity_conflicts ──
@@ -217,6 +233,95 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
         });
 
         // ── storage_volumes / import_jobs / import_files ──
+        modelBuilder.Entity<StorageLocation>(e =>
+        {
+            e.ToTable("storage_locations");
+            e.Property(l => l.Id).HasColumnName("id");
+            e.Property(l => l.Name).HasColumnName("name");
+            e.Property(l => l.Kind).HasColumnName("kind");
+            e.Property(l => l.RootPath).HasColumnName("root_path");
+            e.Property(l => l.AzureContainer).HasColumnName("azure_container");
+            e.Property(l => l.ConnectionKey).HasColumnName("connection_key");
+            e.Property(l => l.Role).HasColumnName("role");
+            e.Property(l => l.Status).HasColumnName("status");
+            e.Property(l => l.CapacityBytes).HasColumnName("capacity_bytes");
+            e.Property(l => l.HighWatermarkPct).HasColumnName("high_watermark_pct");
+            e.Property(l => l.LowWatermarkPct).HasColumnName("low_watermark_pct");
+            e.Property(l => l.IsDefault).HasColumnName("is_default");
+            e.Property(l => l.ConfigManaged).HasColumnName("config_managed");
+            e.Property(l => l.Description).HasColumnName("description");
+            e.Property(l => l.CreatedAt).HasColumnName("created_at");
+            e.Property(l => l.UpdatedAt).HasColumnName("updated_at");
+        });
+
+        modelBuilder.Entity<StorageMigration>(e =>
+        {
+            e.ToTable("storage_migrations");
+            e.Property(x => x.Id).HasColumnName("id");
+            e.Property(x => x.SourceLocationId).HasColumnName("source_location_id");
+            e.Property(x => x.TargetLocationId).HasColumnName("target_location_id");
+            e.Property(x => x.AgentAe).HasColumnName("agent_ae");
+            e.Property(x => x.DeleteSource).HasColumnName("delete_source");
+            e.Property(x => x.SourceDeleteGraceMinutes).HasColumnName("source_delete_grace_minutes");
+            e.Property(x => x.Concurrency).HasColumnName("concurrency");
+            e.Property(x => x.Status).HasColumnName("status");
+            e.Property(x => x.TotalInstances).HasColumnName("total_instances");
+            e.Property(x => x.TotalBytes).HasColumnName("total_bytes");
+            e.Property(x => x.CopiedInstances).HasColumnName("copied_instances");
+            e.Property(x => x.CopiedBytes).HasColumnName("copied_bytes");
+            e.Property(x => x.FailedInstances).HasColumnName("failed_instances");
+            e.Property(x => x.SourceDeleted).HasColumnName("source_deleted");
+            e.Property(x => x.CursorInstanceId).HasColumnName("cursor_instance_id");
+            e.Property(x => x.SweepDone).HasColumnName("sweep_done");
+            e.Property(x => x.LastError).HasColumnName("last_error");
+            e.Property(x => x.Actor).HasColumnName("actor");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.Property(x => x.StartedAt).HasColumnName("started_at");
+            e.Property(x => x.FinishedAt).HasColumnName("finished_at");
+            e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
+        });
+        modelBuilder.Entity<StorageMigrationItem>(e =>
+        {
+            e.ToTable("storage_migration_items");
+            e.Property(x => x.Id).HasColumnName("id");
+            e.Property(x => x.MigrationId).HasColumnName("migration_id");
+            e.Property(x => x.InstanceId).HasColumnName("instance_id");
+            e.Property(x => x.SourceBlobKey).HasColumnName("source_blob_key");
+            e.Property(x => x.Status).HasColumnName("status");
+            e.Property(x => x.Error).HasColumnName("error");
+            e.Property(x => x.MovedAt).HasColumnName("moved_at");
+            e.Property(x => x.DeletedAt).HasColumnName("deleted_at");
+        });
+
+        modelBuilder.Entity<RelayItem>(e =>
+        {
+            e.ToTable("relay_items");
+            e.Property(x => x.Id).HasColumnName("id");
+            e.Property(x => x.RouteId).HasColumnName("route_id");
+            e.Property(x => x.LocationId).HasColumnName("location_id");
+            e.Property(x => x.InstanceUid).HasColumnName("instance_uid");
+            e.Property(x => x.BlobKey).HasColumnName("blob_key");
+            e.Property(x => x.Sha256).HasColumnName("sha256");
+            e.Property(x => x.SizeBytes).HasColumnName("size_bytes");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+        });
+
+        modelBuilder.Entity<StorageEvent>(e =>
+        {
+            e.ToTable("storage_events");
+            e.Property(x => x.Id).HasColumnName("id");
+            e.Property(x => x.At).HasColumnName("at");
+            e.Property(x => x.Event).HasColumnName("event");
+            e.Property(x => x.Actor).HasColumnName("actor");
+            e.Property(x => x.AgentAe).HasColumnName("agent_ae");
+            e.Property(x => x.LocationId).HasColumnName("location_id");
+            e.Property(x => x.MigrationId).HasColumnName("migration_id");
+            e.Property(x => x.StudyUid).HasColumnName("study_uid");
+            e.Property(x => x.Instances).HasColumnName("instances");
+            e.Property(x => x.Bytes).HasColumnName("bytes");
+            e.Property(x => x.Detail).HasColumnName("detail");
+        });
+
         modelBuilder.Entity<StorageVolume>(e =>
         {
             e.ToTable("storage_volumes");
@@ -381,6 +486,15 @@ public class ArchiveDbContext(DbContextOptions<ArchiveDbContext> options) : DbCo
             e.Property(a => a.ConfigInstanceConcurrency).HasColumnName("config_instance_concurrency");
             e.Property(a => a.StagingBacklog).HasColumnName("staging_backlog");
             e.Property(a => a.StagingOldestSeconds).HasColumnName("staging_oldest_seconds");
+            e.Property(a => a.StagingFreeBytes).HasColumnName("staging_free_bytes");
+            e.Property(a => a.StagingTotalBytes).HasColumnName("staging_total_bytes");
+            e.Property(a => a.ArchiveMode).HasColumnName("archive_mode");
+            e.Property(a => a.StorageLocationId).HasColumnName("storage_location_id");
+            e.Property(a => a.RetentionDays).HasColumnName("retention_days");
+            e.Property(a => a.PurgeRequiresDelivery).HasColumnName("purge_requires_delivery");
+            e.Property(a => a.CloudRelayEnabled).HasColumnName("cloud_relay_enabled");
+            e.Property(a => a.RelayLocationId).HasColumnName("relay_location_id");
+            e.Property(a => a.PolicyUpdatedAt).HasColumnName("policy_updated_at");
         });
     }
 }

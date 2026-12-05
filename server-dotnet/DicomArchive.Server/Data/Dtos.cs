@@ -3,7 +3,8 @@ namespace DicomArchive.Server.Data;
 
 // IngestEndpoints
 record AgentRegistration(string AeTitle, string Host, int? ListenPort, string? StorageBackend, string? Version, bool? RemoteRoutingEnabled = false);
-record AgentHeartbeat(string AeTitle, long InstancesDelta, int? StagingBacklog = null, int? StagingOldestSeconds = null);
+record AgentHeartbeat(string AeTitle, long InstancesDelta, int? StagingBacklog = null, int? StagingOldestSeconds = null,
+    long? StagingFreeBytes = null, long? StagingTotalBytes = null);
 
 // AgentEndpoints
 record AgentUpdate(string? Description, bool? Enabled, int? ConfigInstanceConcurrency);
@@ -18,7 +19,7 @@ record RuleIn(string Name, int Priority, bool Enabled, string? MatchModality, st
 
 // StudyEndpoints
 record StudySummary(int Id, string StudyUid, DateOnly? StudyDate, string? Accession, string? Description, string? Modality, string PatientId, string? PatientName, DateOnly? BirthDate, int SeriesCount, int InstanceCount,
-    List<string> Modalities, string PatientIssuer, bool PatientIdMissing);
+    List<string> Modalities, string PatientIssuer, bool PatientIdMissing, int PurgedCount = 0, bool LegalHold = false);
 record StatsResult(long TotalPatients, long TotalStudies, long TotalSeries, long TotalInstances, long TotalBytes,
     long RoutesOk, long RoutesFailed, long RoutesQueued,
     long RemotePublished, long RemoteClaimed, long RemoteDelivered);

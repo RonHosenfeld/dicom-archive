@@ -31,6 +31,10 @@ public class Exam
     public List<string> Modalities { get; set; } = [];
     public string? ReferringPhysician { get; set; }
     public DateTime? CreatedAt { get; set; }
+    /// <summary>Under legal hold: never purged, and migrations never delete its source copy.</summary>
+    public bool LegalHold { get; set; }
+    public string? LegalHoldReason { get; set; }
+    public DateTime? LegalHoldAt { get; set; }
 
     public Patient Patient { get; set; } = null!;
     public List<Series> SeriesList { get; set; } = [];
@@ -72,6 +76,13 @@ public class Instance
     public string? SendingAe { get; set; }
     public string? ReceivingAe { get; set; }
     public string Status { get; set; } = "stored";
+    /// <summary>Where the blob lives (null = default location, or a volume:// key).</summary>
+    public int? StorageLocationId { get; set; }
+    /// <summary>Previous copy of a re-sent instance that moved location/key; deleted on confirm.</summary>
+    public int? PrevStorageLocationId { get; set; }
+    public string? PrevBlobKey { get; set; }
+    /// <summary>When a cache agent's retention removed the file (status 'purged').</summary>
+    public DateTime? PurgedAt { get; set; }
 
     public Series Series { get; set; } = null!;
 }
@@ -178,9 +189,27 @@ public class RemoteRoutingLogEntry
     public DateTime? LastInstanceAt { get; set; }
     /// <summary>Instances arrived while the agent was delivering; re-route after the ack.</summary>
     public bool ResendAfterAck { get; set; }
+    /// <summary>Cloud relay: the Azure location the study was staged in, and when.</summary>
+    public int? RelayLocationId { get; set; }
+    public DateTime? RelayStagedAt { get; set; }
+    public DateTime? RelayAttemptedAt { get; set; }
+    public string? RelayError { get; set; }
 
     public RoutingRule? Rule { get; set; }
     public AeDestination? Destination { get; set; }
+}
+
+/// <summary>One instance staged in a relay container for one remote route.</summary>
+public class RelayItem
+{
+    public long Id { get; set; }
+    public int RouteId { get; set; }
+    public int LocationId { get; set; }
+    public string InstanceUid { get; set; } = "";
+    public string BlobKey { get; set; } = "";
+    public string Sha256 { get; set; } = "";
+    public long SizeBytes { get; set; }
+    public DateTime CreatedAt { get; set; }
 }
 
 public class Agent
@@ -201,6 +230,96 @@ public class Agent
     public int StagingBacklog { get; set; }
     /// <summary>Age in seconds of the oldest un-confirmed staged instance (from heartbeat).</summary>
     public int StagingOldestSeconds { get; set; }
+    /// <summary>Free / total bytes on the agent's staging disk (from heartbeat).</summary>
+    public long? StagingFreeBytes { get; set; }
+    public long? StagingTotalBytes { get; set; }
+
+    // ── Storage policy ──
+    /// <summary><see cref="AgentArchiveMode"/>: permanent archive, or cache (purged by retention).</summary>
+    public string ArchiveMode { get; set; } = AgentArchiveMode.Permanent;
+    /// <summary>Where this agent's new instances are written (null = default location).</summary>
+    public int? StorageLocationId { get; set; }
+    /// <summary>Cache mode: purge exams this many days after their last instance arrived.</summary>
+    public int? RetentionDays { get; set; }
+    /// <summary>Cache mode: only purge exams that were delivered to at least one destination.</summary>
+    public bool PurgeRequiresDelivery { get; set; } = true;
+    /// <summary>Remote routing through this agent downloads from an Azure relay container.</summary>
+    public bool CloudRelayEnabled { get; set; }
+    public int? RelayLocationId { get; set; }
+    public DateTime? PolicyUpdatedAt { get; set; }
+}
+
+/// <summary>A copy-then-repoint move of instances from one storage location to another.</summary>
+public class StorageMigration
+{
+    public int Id { get; set; }
+    public int SourceLocationId { get; set; }
+    public int TargetLocationId { get; set; }
+    /// <summary>Only this agent's instances; null = everything in the source location.</summary>
+    public string? AgentAe { get; set; }
+    public bool DeleteSource { get; set; } = true;
+    public int SourceDeleteGraceMinutes { get; set; } = 60;
+    public int Concurrency { get; set; } = 4;
+    public string Status { get; set; } = StorageMigrationStatus.Queued;
+    public long? TotalInstances { get; set; }
+    public long? TotalBytes { get; set; }
+    public long CopiedInstances { get; set; }
+    public long CopiedBytes { get; set; }
+    public long FailedInstances { get; set; }
+    public long SourceDeleted { get; set; }
+    public int CursorInstanceId { get; set; }
+    public bool SweepDone { get; set; }
+    public string? LastError { get; set; }
+    public string? Actor { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public DateTime? StartedAt { get; set; }
+    public DateTime? FinishedAt { get; set; }
+    public DateTime? UpdatedAt { get; set; }
+}
+
+public static class StorageMigrationStatus
+{
+    public const string Queued = "queued";
+    public const string Running = "running";
+    public const string Paused = "paused";
+    public const string Completed = "completed";
+    public const string Failed = "failed";
+    public const string Cancelled = "cancelled";
+}
+
+public class StorageMigrationItem
+{
+    public long Id { get; set; }
+    public int MigrationId { get; set; }
+    public int InstanceId { get; set; }
+    public string SourceBlobKey { get; set; } = "";
+    /// <summary>source_pending | source_deleted | source_kept | failed</summary>
+    public string Status { get; set; } = "";
+    public string? Error { get; set; }
+    public DateTime MovedAt { get; set; }
+    public DateTime? DeletedAt { get; set; }
+}
+
+public static class AgentArchiveMode
+{
+    public const string Permanent = "permanent";
+    public const string Cache = "cache";
+}
+
+/// <summary>Audit trail entry for storage policy changes, migrations, purges and legal holds.</summary>
+public class StorageEvent
+{
+    public long Id { get; set; }
+    public DateTime At { get; set; }
+    public string Event { get; set; } = "";
+    public string? Actor { get; set; }
+    public string? AgentAe { get; set; }
+    public int? LocationId { get; set; }
+    public int? MigrationId { get; set; }
+    public string? StudyUid { get; set; }
+    public int? Instances { get; set; }
+    public long? Bytes { get; set; }
+    public string? Detail { get; set; }
 }
 
 public class PatientIdentityConflict
@@ -220,6 +339,58 @@ public class PatientIdentityConflict
 }
 
 /// <summary>A read-only directory tree of pre-existing DICOM files, cataloged in place.</summary>
+/// <summary>A place exam files are written to: a filesystem / NAS root or an Azure container.</summary>
+public class StorageLocation
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+    public string Kind { get; set; } = StorageLocationKind.Local;
+    public string? RootPath { get; set; }
+    public string? AzureContainer { get; set; }
+    /// <summary>Name of the server setting holding the Azure connection string (never the secret itself).</summary>
+    public string? ConnectionKey { get; set; }
+    public string Role { get; set; } = StorageLocationRole.Archive;
+    public string Status { get; set; } = StorageLocationStatus.Active;
+    public long? CapacityBytes { get; set; }
+    public int HighWatermarkPct { get; set; } = 90;
+    public int LowWatermarkPct { get; set; } = 80;
+    public bool IsDefault { get; set; }
+    /// <summary>Backend comes from STORAGE_BACKEND / LOCAL_STORAGE_PATH / AZURE_CONTAINER, not this row.</summary>
+    public bool ConfigManaged { get; set; }
+    public string? Description { get; set; }
+    public DateTime? CreatedAt { get; set; }
+    public DateTime? UpdatedAt { get; set; }
+}
+
+public static class StorageLocationKind
+{
+    public const string Local = "local";
+    public const string Azure = "azure";
+    public static readonly string[] All = [Local, Azure];
+}
+
+public static class StorageLocationRole
+{
+    /// <summary>Permanent archive.</summary>
+    public const string Archive = "archive";
+    /// <summary>Temporary storage for cache agents; purged by retention.</summary>
+    public const string Cache = "cache";
+    /// <summary>Azure staging area for cloud-relayed remote routing.</summary>
+    public const string Relay = "relay";
+    public static readonly string[] All = [Archive, Cache, Relay];
+}
+
+public static class StorageLocationStatus
+{
+    /// <summary>Accepts new writes.</summary>
+    public const string Active = "active";
+    /// <summary>Readable; no new instances are written here (e.g. being migrated away from).</summary>
+    public const string ReadOnly = "read_only";
+    /// <summary>Emptied by a migration; readable for stragglers, never written.</summary>
+    public const string Retired = "retired";
+    public static readonly string[] All = [Active, ReadOnly, Retired];
+}
+
 public class StorageVolume
 {
     public int Id { get; set; }

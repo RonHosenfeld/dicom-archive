@@ -38,6 +38,7 @@ public static class IngestEndpoints
         // Remote routing: polling + acknowledgment
         group.MapGet("/pending-routes", PendingRoutes);
         group.MapPost("/remote-routing/{id:int}/ack", AckRemoteRouting);
+        group.MapPost("/remote-routing/{id:int}/fail", FailRemoteRouting);
 
         // Manual routing (used by UI, does not require agent auth)
         app.MapPost("/api/route/instance/{instanceUid}/to/{destId:int}", RouteInstance);
@@ -133,6 +134,7 @@ public static class IngestEndpoints
 
     static async Task<IResult> Prepare(
         ArchiveDbContext db,
+        StorageLocationRegistry locations,
         HttpRequest request,
         ILogger<Program> logger,
         [FromBody] PrepareRequest body)
@@ -140,16 +142,36 @@ public static class IngestEndpoints
         if (string.IsNullOrEmpty(body.InstanceUid))
             return Results.BadRequest(new { ok = false, error = "Missing instance_uid" });
 
+        var existing = await db.Instances.AsNoTracking()
+            .Where(i => i.InstanceUid == body.InstanceUid)
+            .Select(i => new { i.Id, i.Status, i.Sha256, i.BlobKey, i.StorageLocationId })
+            .FirstOrDefaultAsync();
+
+        // ── Storage target: the receiving agent's policy (see StoragePolicy.ChooseTarget) ──
+        var agentLocationId = await db.Agents.AsNoTracking()
+            .Where(a => a.AeTitle == body.AeTitle)
+            .Select(a => a.StorageLocationId)
+            .FirstOrDefaultAsync();
+        var defaultEntry = locations.Default;
+        var agentEntry = TryGetLocation(locations, agentLocationId, logger);
+        var existingEntry = existing is { Status: "stored" } && !StorageVolumeRegistry.IsVolumeKey(existing.BlobKey)
+            ? TryGetLocation(locations, existing.StorageLocationId ?? defaultEntry.Location.Id, logger)
+            : null;
+        var chosen = StoragePolicy.ChooseTarget(
+            agentEntry is null ? null : LocationInfo.From(agentEntry.Location),
+            LocationInfo.From(defaultEntry.Location),
+            existingEntry is null ? null : LocationInfo.From(existingEntry.Location));
+        if (agentEntry is { Writable: false } && chosen.Id != agentEntry.Location.Id)
+            logger.LogWarning("Prepare: agent {Ae}'s storage location '{Name}' is {Status}; writing {Uid} to '{Target}'",
+                body.AeTitle, agentEntry.Location.Name, agentEntry.Location.Status, body.InstanceUid, chosen.Name);
+
         // Duplicate send of an identical, already-stored object (modality re-send,
         // agent retry after a lost confirm response): nothing to upload, nothing to route.
         if (!string.IsNullOrEmpty(body.Sha256))
         {
-            var existing = await db.Instances.AsNoTracking()
-                .Where(i => i.InstanceUid == body.InstanceUid)
-                .Select(i => new { i.Id, i.Status, i.Sha256, i.BlobKey })
-                .FirstOrDefaultAsync();
             if (existing is { Status: "stored" } &&
-                string.Equals(existing.Sha256, body.Sha256, StringComparison.OrdinalIgnoreCase))
+                string.Equals(existing.Sha256, body.Sha256, StringComparison.OrdinalIgnoreCase) &&
+                (existingEntry is null || chosen.Id == existingEntry.Location.Id))   // not a cache → archive promotion
             {
                 logger.LogInformation("Prepare: instance {Uid} already stored with identical SHA-256 — skipping upload",
                     body.InstanceUid);
@@ -282,12 +304,27 @@ public static class IngestEndpoints
         var instanceId = await UpsertReturningIdAsync(db, """
             INSERT INTO instances (series_id, instance_uid, blob_key, size_bytes, sha256,
                                    sending_ae, receiving_ae, received_at, status,
-                                   instance_number, transfer_syntax, rows, columns, sop_class_uid)
-            VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, NOW(), 'pending', @p7, @p8, @p9, @p10, @p11)
+                                   instance_number, transfer_syntax, rows, columns, sop_class_uid,
+                                   storage_location_id)
+            VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, NOW(), 'pending', @p7, @p8, @p9, @p10, @p11, @p12)
             ON CONFLICT (instance_uid) DO UPDATE
                 SET status          = 'pending',
                     sha256          = EXCLUDED.sha256,
                     blob_key        = EXCLUDED.blob_key,
+                    storage_location_id = EXCLUDED.storage_location_id,
+                    -- Remember a stored copy that this re-send moves, so confirm can delete it.
+                    prev_storage_location_id = CASE
+                        WHEN instances.status = 'stored'
+                         AND (instances.storage_location_id IS DISTINCT FROM EXCLUDED.storage_location_id
+                              OR instances.blob_key <> EXCLUDED.blob_key)
+                         AND instances.blob_key NOT LIKE 'volume://%'
+                        THEN instances.storage_location_id ELSE instances.prev_storage_location_id END,
+                    prev_blob_key = CASE
+                        WHEN instances.status = 'stored'
+                         AND (instances.storage_location_id IS DISTINCT FROM EXCLUDED.storage_location_id
+                              OR instances.blob_key <> EXCLUDED.blob_key)
+                         AND instances.blob_key NOT LIKE 'volume://%'
+                        THEN instances.blob_key ELSE instances.prev_blob_key END,
                     instance_number = COALESCE(EXCLUDED.instance_number, instances.instance_number),
                     transfer_syntax = COALESCE(EXCLUDED.transfer_syntax, instances.transfer_syntax),
                     rows            = COALESCE(EXCLUDED.rows, instances.rows),
@@ -303,7 +340,8 @@ public static class IngestEndpoints
                  (object?)body.TransferSyntax ?? DBNull.Value,
                  (object?)body.Rows ?? DBNull.Value,
                  (object?)body.Columns ?? DBNull.Value,
-                 (object?)body.SopClassUid ?? DBNull.Value);
+                 (object?)body.SopClassUid ?? DBNull.Value,
+                 chosen.Id);
 
         // ── Build upload URL ──
         // Return a server-proxied upload URL. The agent PUTs the file here; the server
@@ -324,6 +362,17 @@ public static class IngestEndpoints
             upload_url            = uploadUrl,
             upload_url_expires_at = expiresAt,
         });
+    }
+
+    static StorageLocationRegistry.Entry? TryGetLocation(StorageLocationRegistry locations, int? id, ILogger logger)
+    {
+        if (id is null) return null;
+        try { return locations.Get(id); }
+        catch (InvalidOperationException ex)
+        {
+            logger.LogWarning("Storage location {Id} unavailable: {Error}", id, ex.Message);
+            return null;
+        }
     }
 
     // ── Step 2: Upload (server-proxied) ────────────────────────────────────────
@@ -349,12 +398,18 @@ public static class IngestEndpoints
             // Hash is computed over the bytes the server actually writes; the blob is
             // only committed if it matches the SHA-256 / size declared at /prepare.
             stored = await storage.StoreFromStreamAsync(
-                instance.BlobKey, request.Body, instance.Sha256, instance.SizeBytes, ct);
+                instance.Blob(), request.Body, instance.Sha256, instance.SizeBytes, ct);
         }
         catch (BlobIntegrityException ex)
         {
             logger.LogWarning("Upload rejected for instance {Id}: {Error}", instanceId, ex.Message);
             return Results.UnprocessableEntity(new { ok = false, error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            // Target location not writable / misconfigured: the agent keeps the file staged and retries.
+            logger.LogError("Upload failed for instance {Id}: {Error}", instanceId, ex.Message);
+            return Results.Problem(ex.Message, statusCode: StatusCodes.Status503ServiceUnavailable);
         }
 
         instance.Sha256    = stored.Sha256;
@@ -405,7 +460,28 @@ public static class IngestEndpoints
 
         instance.Status = "stored";
         if (!string.IsNullOrEmpty(instance.BlobKey))
-            instance.BlobUri = storage.GetBlobUri(instance.BlobKey);
+            instance.BlobUri = storage.GetBlobUri(instance.Blob());
+
+        // A re-send that moved the instance (new location or key): drop the superseded copy.
+        if (instance.PrevBlobKey is { Length: > 0 } prevKey)
+        {
+            var prev = new BlobRef(instance.PrevStorageLocationId, prevKey);
+            if (prev != instance.Blob())
+            {
+                try
+                {
+                    await storage.DeleteAsync(prev);
+                    logger.LogInformation("Confirm: removed superseded copy of {Uid} at {Prev}", instance.InstanceUid, prev);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning("Confirm: could not remove superseded copy {Prev} of {Uid}: {Error}",
+                        prev, instance.InstanceUid, ex.Message);
+                }
+            }
+            instance.PrevStorageLocationId = null;
+            instance.PrevBlobKey = null;
+        }
         await db.SaveChangesAsync();
 
         // ── Trigger routing engine ──
@@ -497,6 +573,11 @@ public static class IngestEndpoints
                 logger.LogWarning("Agent [{Ae}] has {Backlog} staged instance(s) not yet stored (oldest {Age}s)",
                     ae, backlog, agent.StagingOldestSeconds);
         }
+        if (body.StagingFreeBytes is { } free)
+        {
+            agent.StagingFreeBytes  = free;
+            agent.StagingTotalBytes = body.StagingTotalBytes;
+        }
         await db.SaveChangesAsync();
 
         var config = new Dictionary<string, int>();
@@ -532,6 +613,10 @@ public static class IngestEndpoints
                 WHERE id IN (
                     SELECT id FROM remote_routing_log
                     WHERE remote_agent_ae = @p0 AND status = 'published'
+                      -- Cloud relay agents only see routes once the study is staged in Azure.
+                      AND (relay_staged_at IS NOT NULL
+                           OR NOT EXISTS (SELECT 1 FROM agents a WHERE a.ae_title = @p0
+                                          AND a.cloud_relay_enabled AND a.relay_location_id IS NOT NULL))
                     ORDER BY published_at
                     LIMIT 5
                     FOR UPDATE SKIP LOCKED
@@ -566,6 +651,7 @@ public static class IngestEndpoints
             destination_host = e.Destination?.Host,
             destination_port = e.Destination?.Port ?? 104,
             instance_count = e.InstanceCount,
+            relay = e.RelayStagedAt is not null,
         }).ToList();
 
         logger.LogInformation("Agent {Ae} claimed {Count} pending route(s)", ae, result.Count);
@@ -574,8 +660,29 @@ public static class IngestEndpoints
 
     // ── Study download for remote agents ────────────────────────────────────────
 
-    static async Task<IResult> ListStudyInstances(ArchiveDbContext db, string studyUid)
+    static async Task<IResult> ListStudyInstances(ArchiveDbContext db, StorageLocationRegistry registry, string studyUid,
+        [FromQuery(Name = "route_id")] int? routeId, CancellationToken ct)
     {
+        // Cloud relay: the staged snapshot, each with a direct Azure download URL and the
+        // SHA-256 of exactly the bytes the agent will receive.
+        if (routeId is int rid && await RelayStagingService.DownloadUrlsAsync(db, registry, rid, ct) is { } relayed)
+        {
+            var meta = await db.Instances.AsNoTracking()
+                .Where(i => i.Series.Exam.StudyUid == studyUid)
+                .Select(i => new { i.InstanceUid, SeriesUid = i.Series.SeriesUid, Modality = i.Series.Modality ?? i.Series.Exam.Modality })
+                .ToDictionaryAsync(i => i.InstanceUid, ct);
+            return Results.Ok(relayed.Select(kv => new
+            {
+                instance_uid = kv.Key,
+                size_bytes = kv.Value.Size,
+                sha256 = kv.Value.Sha256,
+                download_url = kv.Value.Url,
+                download_sha256 = kv.Value.Sha256,
+                series_uid = meta.GetValueOrDefault(kv.Key)?.SeriesUid,
+                modality = meta.GetValueOrDefault(kv.Key)?.Modality,
+            }));
+        }
+
         var instances = await db.Instances
             .Where(i => i.Series.Exam.StudyUid == studyUid && i.Status == "stored")
             .Select(i => new
@@ -610,11 +717,11 @@ public static class IngestEndpoints
         {
             var dest = await db.AeDestinations.AsNoTracking().FirstOrDefaultAsync(d => d.Id == destId, ct);
             if (dest is not null && !string.IsNullOrEmpty(dest.CoercionAction) && !string.IsNullOrEmpty(dest.CoercionPrefix))
-                return await CoercedDownloadAsync(storage, logger, instance.BlobKey, instanceUid,
+                return await CoercedDownloadAsync(storage, logger, instance.Blob(), instanceUid,
                     dest.CoercionAction, dest.CoercionPrefix, ct);
         }
 
-        return await DicomBlobResults.FileAsync(storage, logger, instance.BlobKey, $"{instanceUid}.dcm", ct);
+        return await DicomBlobResults.FileAsync(storage, logger, instance.Blob(), $"{instanceUid}.dcm", ct);
     }
 
     /// <summary>
@@ -622,13 +729,13 @@ public static class IngestEndpoints
     /// memory) and streams it; the temp file is deleted when the response stream closes.
     /// </summary>
     static async Task<IResult> CoercedDownloadAsync(
-        DicomArchive.Server.Services.StorageService storage, ILogger logger, string blobKey,
+        DicomArchive.Server.Services.StorageService storage, ILogger logger, BlobRef blobRef,
         string instanceUid, string action, string prefix, CancellationToken ct)
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"dcm_coerced_{Guid.NewGuid():N}.dcm");
         try
         {
-            using (var blob = await storage.GetLocalFileAsync(blobKey))
+            using (var blob = await storage.GetLocalFileAsync(blobRef, ct))
             {
                 var dicomFile = await FellowOakDicom.DicomFile.OpenAsync(
                     blob.Path, FellowOakDicom.FileReadOption.ReadLargeOnDemand);
@@ -643,8 +750,8 @@ public static class IngestEndpoints
         catch (FileNotFoundException ex)
         {
             try { File.Delete(tmp); } catch { /* best effort */ }
-            logger.LogError("Indexed blob is missing from storage: {BlobKey} ({Error})", blobKey, ex.Message);
-            return Results.Problem($"Stored file for this instance is missing ({blobKey})", statusCode: 404);
+            logger.LogError("Indexed blob is missing from storage: {Blob} ({Error})", blobRef, ex.Message);
+            return Results.Problem($"Stored file for this instance is missing ({blobRef.Key})", statusCode: 404);
         }
         catch
         {
@@ -684,6 +791,24 @@ public static class IngestEndpoints
         }
 
         logger.LogInformation("Remote route {Id} acknowledged as delivered (study={StudyUid})", id, entry.StudyUid);
+        return Results.Ok(new { ok = true });
+    }
+
+    public record RemoteFailure(string? Error, int? Delivered);
+
+    /// <summary>
+    /// The agent could not deliver every instance. The route stays claimed, so the stale-claim
+    /// reset re-publishes it after 5 minutes (a natural back-off); the error is kept for the UI.
+    /// </summary>
+    static async Task<IResult> FailRemoteRouting(ArchiveDbContext db, int id, [FromBody] RemoteFailure? body, ILogger<Program> logger)
+    {
+        var entry = await db.RemoteRoutingLog.FindAsync(id);
+        if (entry is null) return Results.NotFound(new { error = "Remote routing entry not found" });
+        entry.LastError = body?.Error is { Length: > 0 } e ? e[..Math.Min(e.Length, 2000)] : "delivery failed";
+        if (body?.Delivered is int n) entry.InstancesDelivered = n;
+        await db.SaveChangesAsync();
+        logger.LogWarning("Remote route {Id} (study {Study}) failed on agent {Agent}: {Error}",
+            id, entry.StudyUid, entry.RemoteAgentAe, entry.LastError);
         return Results.Ok(new { ok = true });
     }
 

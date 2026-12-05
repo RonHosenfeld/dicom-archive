@@ -259,6 +259,84 @@ received\
 
 See [Section 12](#12-cloud-storage-s3--azure).
 
+### Per-agent storage: archive locations, cache agents, migrations, cloud relay
+
+The settings above define the **default** storage location. On the **Storage** page you can add
+more locations and give each agent its own storage policy.
+
+**Locations.** Each location is a NAS share or local folder, or an Azure container. Every location has a **role**:
+
+| Role | Used for |
+|------|----------|
+| `archive` | Permanent storage. Permanent-archive agents write here. |
+| `cache` | Temporary storage for *cache agents*. Exams are purged by retention. |
+| `relay` | An Azure container used to stage remote routes ("route through Azure"). |
+
+- **NAS locations** must be inside `STORAGE_ALLOWED_ROOTS` in `server.settings.json`. The server's
+  service account needs Modify rights on the share.
+- **Azure locations** name a server setting that holds their connection string, for example
+  `"ARCHIVE_AZURE": "DefaultEndpointsProtocol=https;AccountName=..."`. Connection strings are
+  never stored in the database.
+- The server refuses to add a location it cannot write to.
+- **Capacity** is optional. Set it as a quota with high/low watermarks. Without a quota, the disk
+  size is the limit for NAS locations.
+- The default location always follows `STORAGE_BACKEND` / `LOCAL_STORAGE_PATH` / `AZURE_CONTAINER`.
+
+**Agent policy** (Agents or Storage page → edit):
+
+- **Permanent archive.** New exams go to the chosen archive location. Changing the location
+  applies to *new* exams immediately. Existing exams move only through a migration.
+- **Cache.** Exams are purged after *N* days, or when the cache passes its high watermark (oldest
+  first, down to the low watermark). An exam is only purged when it is **safe**:
+  - no routes are queued, sending or retrying;
+  - no remote route is waiting to be acknowledged;
+  - no route is dead;
+  - it is not under legal hold;
+  - by default, it has been delivered to at least one destination.
+
+  Blocked exams are listed on the Storage page with the reason. Purged exams keep their index
+  records and show as *purged*. Downloads and viewers return *410 Gone* for them, and C-FIND no
+  longer returns them. Retention runs every `RETENTION_INTERVAL_MINUTES` (default 60), or on
+  demand with **Run now**. Use **Preview** to see what would be purged and why. Set
+  `RETENTION_ENABLED=false` to stop all automatic purging.
+- **Re-sends.** An instance that is already archived is never moved into a cache. If a
+  permanent-archive agent re-sends an instance that is in a cache, it is promoted to that agent's
+  archive and the cached copy is removed.
+
+**Migrations** (Storage → New migration) copy exams from one location to another:
+
+1. Each copy is checked against the stored SHA-256, then the index is repointed.
+2. The source copy is deleted after a grace period (default 60 minutes), so reads in progress can
+   finish. Exams under **legal hold** always keep their source copy.
+3. A migration can be paused, resumed or cancelled, and resumes after a server restart. A dry run
+   shows the size and whether the target has room.
+
+Recommended order:
+
+1. Point the agent at the new location, so new exams already land there.
+2. Migrate the old exams.
+3. Set the old location to *retired*.
+
+Archived exams can only move to another archive location.
+
+**Route through Azure (cloud relay).** Remote destinations are served by an agent at the remote
+site. That agent already polls the server over HTTPS, so no VPN is needed. With the relay enabled,
+the bytes no longer cross the server's uplink:
+
+1. The server stages each study in the agent's relay container (`relay/<route>/<instance>.dcm`),
+   with destination coercion already applied.
+2. The agent downloads the files from Azure with short-lived SAS URLs (2 hours) and checks each
+   one's SHA-256.
+3. Relay copies are deleted once the agent acknowledges delivery.
+
+Also add a lifecycle rule on the relay container (for example, delete blobs older than 7 days) as
+a backstop. The relay location needs an account-key connection string so the server can issue SAS
+URLs.
+
+**Legal hold** (study → *Place legal hold*, reason required) stops an exam from ever being purged,
+and keeps its source copy during migrations. Every policy change, migration, purge and hold is
+recorded in the Storage page's audit trail (exportable as CSV).
+
 ---
 
 ### DICOM agent settings (`agent.env`)
