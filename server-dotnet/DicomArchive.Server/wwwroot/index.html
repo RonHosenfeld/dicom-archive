@@ -2100,7 +2100,8 @@ function fmtTime(iso) {
 }
 function fmtBytes(b) {
   if (!b) return '—';
-  return b > 1e6 ? (b/1e6).toFixed(1)+'MB' : b > 1e3 ? (b/1e3).toFixed(0)+'KB' : b+'B';
+  return b >= 1e12 ? (b/1e12).toFixed(2)+'TB' : b >= 1e9 ? (b/1e9).toFixed(1)+'GB'
+       : b > 1e6 ? (b/1e6).toFixed(1)+'MB' : b > 1e3 ? (b/1e3).toFixed(0)+'KB' : b+'B';
 }
 function esc(s) {
   return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -2148,7 +2149,9 @@ function renderMetricsSummary(s) {
 function metricsDateLabel(iso, bucket) {
   const d = new Date(iso);
   if (bucket === 'hour') return d.toLocaleDateString([], {month:'short',day:'numeric'}) + ' ' + d.toLocaleTimeString([], {hour:'numeric'});
-  return d.toLocaleDateString([], {month:'short', day:'numeric'});
+  // Day buckets are UTC calendar days (date_trunc on the server); label them in UTC, otherwise
+  // west-of-UTC browsers show every day one earlier (midnight UTC Dec 5 = Dec 4 local).
+  return d.toLocaleDateString([], {month:'short', day:'numeric', timeZone:'UTC'});
 }
 
 function renderBarChart(containerId, rows) {

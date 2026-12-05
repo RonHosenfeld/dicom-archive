@@ -37,7 +37,7 @@ public static class MetricsEndpoints
               (SELECT COALESCE(SUM(size_bytes),0) FROM instances WHERE received_at >= NOW() - interval '7 days') AS bytes_7d,
               (SELECT COALESCE(SUM(size_bytes),0) FROM instances WHERE received_at >= NOW() - interval '30 days') AS bytes_30d,
               (SELECT COUNT(*) FROM routing_log WHERE status='success' AND queued_at >= NOW() - interval '30 days') AS routes_ok_30d,
-              (SELECT COUNT(*) FROM routing_log WHERE status='failed' AND queued_at >= NOW() - interval '30 days') AS routes_failed_30d";
+              (SELECT COUNT(*) FROM routing_log WHERE status IN ('failed','dead') AND queued_at >= NOW() - interval '30 days') AS routes_failed_30d";
 
         await using var reader = await cmd.ExecuteReaderAsync();
         await reader.ReadAsync();
@@ -163,8 +163,8 @@ public static class MetricsEndpoints
         cmd.CommandText = $@"
             SELECT date_trunc('{bucket}', queued_at) AS period,
                    COUNT(*) FILTER (WHERE status='success') AS success,
-                   COUNT(*) FILTER (WHERE status='failed')  AS failed,
-                   COUNT(*) FILTER (WHERE status='queued')   AS queued,
+                   COUNT(*) FILTER (WHERE status IN ('failed','dead')) AS failed,
+                   COUNT(*) FILTER (WHERE status IN ('queued','sending')) AS queued,
                    AVG(EXTRACT(EPOCH FROM (sent_at - queued_at)))
                        FILTER (WHERE status='success' AND sent_at IS NOT NULL) AS avg_latency_sec
             FROM routing_log

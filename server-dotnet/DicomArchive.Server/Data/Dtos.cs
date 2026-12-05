@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 namespace DicomArchive.Server.Data;
 
 // IngestEndpoints
@@ -23,10 +24,19 @@ record StatsResult(long TotalPatients, long TotalStudies, long TotalSeries, long
     long RemotePublished, long RemoteClaimed, long RemoteDelivered);
 
 // MetricsEndpoints
-record MetricsSummary(long ExamsToday, long Exams7d, long Exams30d,
-    long InstancesToday, long Instances7d, long Instances30d,
-    long BytesToday, long Bytes7d, long Bytes30d,
-    long RoutesOk30d, long RoutesFailed30d);
+// Explicit names: the snake_case policy writes "Exams7d" as "exams7d", but the UI (and any API
+// consumer) expects "exams_7d".
+record MetricsSummary(long ExamsToday,
+    [property: JsonPropertyName("exams_7d")] long Exams7d,
+    [property: JsonPropertyName("exams_30d")] long Exams30d,
+    long InstancesToday,
+    [property: JsonPropertyName("instances_7d")] long Instances7d,
+    [property: JsonPropertyName("instances_30d")] long Instances30d,
+    long BytesToday,
+    [property: JsonPropertyName("bytes_7d")] long Bytes7d,
+    [property: JsonPropertyName("bytes_30d")] long Bytes30d,
+    [property: JsonPropertyName("routes_ok_30d")] long RoutesOk30d,
+    [property: JsonPropertyName("routes_failed_30d")] long RoutesFailed30d);
 record IngestBucket(DateTime Period, long Exams, long Series, long Instances, long Bytes);
 record StorageBucket(DateTime Period, long InstancesAdded, long BytesAdded, long CumulativeBytes);
 record StorageMetrics(long BaseBytes, List<StorageBucket> Buckets);
